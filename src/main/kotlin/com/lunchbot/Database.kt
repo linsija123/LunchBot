@@ -33,7 +33,8 @@ class Database(
                     telegram_message_id INTEGER,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     closed_at TEXT,
-                    admin_notified INTEGER NOT NULL DEFAULT 0
+                    admin_notified INTEGER NOT NULL DEFAULT 0,
+                    educator_finalized INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent()
             )
@@ -101,12 +102,32 @@ class Database(
                 )
                 """.trimIndent()
             )
+
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS educator_list_messages (
+                    list_date TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    PRIMARY KEY (list_date, chat_id),
+                    FOREIGN KEY (list_date)
+                        REFERENCES daily_lists(list_date)
+                        ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
         }
 
         // Оновлення бази даних, створеної попередньою версією
         ensureColumn(
             "daily_lists",
             "admin_notified",
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+
+        ensureColumn(
+            "daily_lists",
+            "educator_finalized",
             "INTEGER NOT NULL DEFAULT 0"
         )
 
@@ -440,6 +461,102 @@ class Database(
             it.setLong(1, childId)
             it.setLong(2, listId)
             return it.executeUpdate() > 0
+        }
+    }
+
+    // Додавання дитини вихователем після закриття батьківського голосування.
+    fun addChildrenAfterClose(date: LocalDate, names: List<String>): Int {
+        val listId = getDailyListId(date) ?: return 0
+        if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) return 0
+
+        var addedCount = 0
+        connection.prepareStatement(
+            """
+            INSERT OR IGNORE INTO children_entries (
+                daily_list_id, name, normalized_name
+            ) VALUES (?, ?, ?)
+            """.trimIndent()
+        ).use { statement ->
+            for (rawName in names) {
+                val name = rawName.trim().replace(Regex("\\s+"), " ")
+                if (name.isBlank()) continue
+                statement.setLong(1, listId)
+                statement.setString(2, name)
+                statement.setString(3, normalizeName(name))
+                addedCount += statement.executeUpdate()
+            }
+        }
+        return addedCount
+    }
+
+    // Видалення дитини вихователем після закриття батьківського голосування.
+    fun removeChildAfterClose(date: LocalDate, childId: Long): Boolean {
+        val listId = getDailyListId(date) ?: return false
+        if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) return false
+        connection.prepareStatement(
+            "DELETE FROM children_entries WHERE id = ? AND daily_list_id = ?"
+        ).use {
+            it.setLong(1, childId)
+            it.setLong(2, listId)
+            return it.executeUpdate() > 0
+        }
+    }
+
+    fun isEducatorFinalized(date: LocalDate): Boolean {
+        connection.prepareStatement(
+            "SELECT educator_finalized FROM daily_lists WHERE list_date = ?"
+        ).use {
+            it.setString(1, date.toString())
+            it.executeQuery().use { result ->
+                return result.next() && result.getInt("educator_finalized") == 1
+            }
+        }
+    }
+
+    fun finalizeEducatorList(date: LocalDate): Boolean {
+        connection.prepareStatement(
+            "UPDATE daily_lists SET educator_finalized = 1 WHERE list_date = ? AND status = 'CLOSED' AND educator_finalized = 0"
+        ).use {
+            it.setString(1, date.toString())
+            return it.executeUpdate() > 0
+        }
+    }
+
+    fun saveEducatorMessage(date: LocalDate, chatId: Long, messageId: Long) {
+        connection.prepareStatement(
+            """
+            INSERT INTO educator_list_messages (list_date, chat_id, message_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(list_date, chat_id) DO UPDATE SET message_id = excluded.message_id
+            """.trimIndent()
+        ).use {
+            it.setString(1, date.toString())
+            it.setLong(2, chatId)
+            it.setLong(3, messageId)
+            it.executeUpdate()
+        }
+    }
+
+    fun getEducatorMessages(date: LocalDate): List<Pair<Long, Long>> {
+        val messages = mutableListOf<Pair<Long, Long>>()
+        connection.prepareStatement(
+            "SELECT chat_id, message_id FROM educator_list_messages WHERE list_date = ?"
+        ).use {
+            it.setString(1, date.toString())
+            it.executeQuery().use { result ->
+                while (result.next()) messages.add(Pair(result.getLong("chat_id"), result.getLong("message_id")))
+            }
+        }
+        return messages
+    }
+
+    fun getEducatorMessage(date: LocalDate, chatId: Long): Long? {
+        connection.prepareStatement(
+            "SELECT message_id FROM educator_list_messages WHERE list_date = ? AND chat_id = ?"
+        ).use {
+            it.setString(1, date.toString())
+            it.setLong(2, chatId)
+            it.executeQuery().use { result -> return if (result.next()) result.getLong("message_id") else null }
         }
     }
 

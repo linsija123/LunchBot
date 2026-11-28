@@ -32,6 +32,7 @@ private const val ADD_PROMPT =
     "Щоб додати дитину, натисніть «Відповісти» на це повідомлення та надішліть ім'я. Кілька імен — кожне з нового рядка. Очікування — 2 хвилини."
 
 private const val ADD_TIMEOUT_MILLIS = 2 * 60 * 1000L
+private val EDUCATOR_FINALIZE_TIME: LocalTime = LocalTime.of(18, 0)
 
 private data class PendingAdd(
     val chatId: Long,
@@ -41,6 +42,7 @@ private data class PendingAdd(
 
 // Очікування вводу прив'язане до конкретного користувача, а не до всієї групи.
 private val pendingAdd = mutableMapOf<Long, PendingAdd>()
+private val pendingEducatorAdd = mutableMapOf<Long, PendingAdd>()
 
 private const val DEFAULT_PROMPT =
     "Надішліть початковий список дітей. Кожне ім'я з нового рядка:"
@@ -423,6 +425,85 @@ private suspend fun showList(
     )
 }
 
+private fun isEducator(userId: Long, database: Database, adminId: Long): Boolean =
+    userId == adminId || userId in database.getAdditionalRecipients()
+
+private fun isEducatorEditingAllowed(date: LocalDate, database: Database): Boolean =
+    database.getListStatus(date) == "CLOSED" &&
+            !database.isEducatorFinalized(date) &&
+            botNow().toLocalTime().isBefore(EDUCATOR_FINALIZE_TIME)
+
+private fun createEducatorKeyboard(children: List<ChildEntry>, editable: Boolean): String {
+    val rows = buildJsonArray {
+        if (editable) {
+            add(buildJsonArray {
+                add(buildJsonObject { put("text", "➕ Додати дитину"); put("callback_data", "edu_add") })
+            })
+            if (children.isNotEmpty()) add(buildJsonArray {
+                add(buildJsonObject { put("text", "🗑 Видалити дитину"); put("callback_data", "edu_del_open") })
+            })
+            add(buildJsonArray {
+                add(buildJsonObject { put("text", "✅ Підтвердити список"); put("callback_data", "edu_finalize") })
+            })
+        }
+    }
+    return buildJsonObject { put("inline_keyboard", rows) }.toString()
+}
+
+private fun renderEducatorList(date: LocalDate, database: Database): String {
+    val children = database.getChildren(date)
+    val body = if (children.isEmpty()) "Дітей у списку немає." else
+        children.mapIndexed { index, child -> "${index + 1}. ${child.name}" }.joinToString("\n")
+    return buildString {
+        appendLine("🔒 Голосування для батьків завершено.")
+        appendLine("Батьки більше не можуть редагувати список у групі.")
+        appendLine()
+        if (isEducatorEditingAllowed(date, database)) {
+            appendLine("Перевірте кількість дітей. Якщо батьки повідомляли вам про зміни особисто, додайте або видаліть дитину кнопками нижче.")
+            appendLine("Після перевірки натисніть «✅ Підтвердити список».")
+        } else {
+            appendLine(if (database.isEducatorFinalized(date)) "✅ Список підтверджено." else "🔒 Час редагування завершено о 18:00.")
+        }
+        appendLine()
+        appendLine(body)
+        appendLine()
+        append("👥 Усього дітей: ${children.size}")
+    }
+}
+
+private suspend fun updateEducatorMessages(client: HttpClient, token: String, database: Database, date: LocalDate) {
+    val children = database.getChildren(date)
+    val editable = isEducatorEditingAllowed(date, database)
+    for ((chatId, messageId) in database.getEducatorMessages(date)) {
+        try {
+            editMessage(client, token, chatId, messageId, renderEducatorList(date, database), createEducatorKeyboard(children, editable))
+        } catch (e: Exception) {
+            println("Could not update educator message for $chatId: ${e.message}")
+        }
+    }
+}
+
+private suspend fun sendEducatorLists(client: HttpClient, token: String, database: Database, date: LocalDate, adminId: Long) {
+    val recipients = (listOf(adminId) + database.getAdditionalRecipients()).distinct()
+    for (recipientId in recipients) {
+        if (database.getEducatorMessage(date, recipientId) != null) continue
+        try {
+            val response = sendMessage(client, token, recipientId, renderEducatorList(date, database),
+                createEducatorKeyboard(database.getChildren(date), isEducatorEditingAllowed(date, database)))
+            val messageId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
+                ?: error("Could not get educator message ID")
+            database.saveEducatorMessage(date, recipientId, messageId)
+        } catch (e: Exception) {
+            println("Could not send educator list to $recipientId: ${e.message}")
+        }
+    }
+}
+
+private suspend fun finalizeEducatorEditing(client: HttpClient, token: String, database: Database, date: LocalDate) {
+    database.finalizeEducatorList(date)
+    updateEducatorMessages(client, token, database, date)
+}
+
 // Щоденне автоматичне створення та закриття списку
 private suspend fun processSchedule(
     client: HttpClient,
@@ -431,117 +512,38 @@ private suspend fun processSchedule(
     adminId: Long
 ) {
     if (database.isPaused()) return
-
     val date = today()
-
     if (isWeekend(date)) return
-
     val currentTime = botNow().toLocalTime()
-
     val startTime = database.getStartTime()
     val closeTime = database.getCloseTime()
-
-    // До встановленого часу публікації нічого не робимо
     if (currentTime.isBefore(startTime)) return
-
     val targetChatId = database.getTargetChatId() ?: return
 
-    // Створення списку з перенесенням попередніх записів
     database.createDailyList(date, cleanupHistory = testDateTime == null)
-
-    // Перевіряємо, чи вже є повідомлення в групі
-    var savedMessage = database.getTelegramMessage(date)
-
-    if (savedMessage == null) {
+    if (database.getTelegramMessage(date) == null) {
         val children = database.getChildren(date)
-
-        val response = sendMessage(
-            client,
-            token,
-            targetChatId,
-            renderList(date, database),
-            createListKeyboard(
-                children,
-                database.getListStatus(date) == "CLOSED"
-            )
-        )
-
-        val messageId = response["result"]
-            ?.jsonObject
-            ?.get("message_id")
-            ?.jsonPrimitive
-            ?.long ?: error("Could not get message ID")
-
-        database.saveTelegramMessage(
-            date,
-            targetChatId,
-            messageId
-        )
-
-        savedMessage = Pair(targetChatId, messageId)
+        val response = sendMessage(client, token, targetChatId, renderList(date, database),
+            createListKeyboard(children, database.getListStatus(date) == "CLOSED"))
+        val messageId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
+            ?: error("Could not get message ID")
+        database.saveTelegramMessage(date, targetChatId, messageId)
     }
 
-    // До встановленого часу закриття список залишається відкритим
     if (currentTime.isBefore(closeTime)) return
 
-    // Закриваємо список, якщо він ще відкритий
-    val wasOpen = database.getListStatus(date) == "OPEN"
-
-    if (wasOpen) {
+    if (database.getListStatus(date) == "OPEN") {
         database.closeDailyList(date)
-
-        try {
-            updateListMessage(
-                client,
-                token,
-                database,
-                date
-            )
-        } catch (e: Exception) {
-            println("Could not update closed list: ${e.message}")
-        }
+        try { updateListMessage(client, token, database, date) }
+        catch (e: Exception) { println("Could not update closed list: ${e.message}") }
     }
 
-    val children = database.getChildren(date)
-    val finalText = buildString {
-        appendLine("✅ Список на сьогодні закрито")
-        appendLine("📅 $date")
-        appendLine()
-        appendLine(
-            if (children.isEmpty()) {
-                "Дітей у списку немає."
-            } else {
-                children.mapIndexed { index, child ->
-                    "${index + 1}. ${child.name}"
-                }.joinToString("\n")
-            }
-        )
-        appendLine()
-        append("👥 Усього дітей: ${children.size}")
-    }
+    // Надсилаємо редагований список адміністратору та всім вихователям-отримувачам.
+    sendEducatorLists(client, token, database, date, adminId)
 
-    // Надсилаємо підсумковий звіт адміністратору
-    if (!database.isAdminNotified(date)) {
-        try {
-            sendMessage(client, token, adminId, finalText)
-            database.markAdminNotified(date)
-            println("Daily list closed and admin notified.")
-        } catch (e: Exception) {
-            println("Could not notify admin: ${e.message}")
-        }
-    }
-
-    // Надсилаємо підсумковий звіт додатковим отримувачам
-    for (recipientId in database.getAdditionalRecipients()) {
-        if (database.isRecipientNotified(date, recipientId)) continue
-
-        try {
-            sendMessage(client, token, recipientId, finalText)
-            database.markRecipientNotified(date, recipientId)
-            println("Daily list sent to additional recipient: $recipientId")
-        } catch (e: Exception) {
-            println("Could not notify additional recipient $recipientId: ${e.message}")
-        }
+    // О 18:00 автоматично завершуємо редагування без додаткових повідомлень.
+    if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) && !database.isEducatorFinalized(date)) {
+        finalizeEducatorEditing(client, token, database, date)
     }
 }
 
@@ -577,6 +579,28 @@ private suspend fun handleMessage(
         ?.jsonPrimitive
         ?.long
 
+    // Ввід імені дитини вихователем після закриття голосування.
+    if (fromId != null) {
+        val pending = pendingEducatorAdd[fromId]
+        if (pending != null && pending.expiresAt <= System.currentTimeMillis()) {
+            pendingEducatorAdd.remove(fromId)
+        } else if (pending != null && pending.chatId == chatId && repliedMessageId == pending.promptMessageId) {
+            if (!isEducator(fromId, database, adminId) || !isEducatorEditingAllowed(date, database)) {
+                pendingEducatorAdd.remove(fromId)
+                sendMessage(client, token, chatId, "Час редагування списку завершено.")
+                return
+            }
+            val names = text.split("\n", ";").map { it.trim() }.filter { it.isNotBlank() }
+            pendingEducatorAdd.remove(fromId)
+            val added = database.addChildrenAfterClose(date, names)
+            updateListMessage(client, token, database, date)
+            updateEducatorMessages(client, token, database, date)
+            editMessage(client, token, chatId, pending.promptMessageId,
+                "Додано дітей: $added.", "{\"inline_keyboard\":[]}")
+            return
+        }
+    }
+
     // Обробляємо ім'я лише як явну відповідь на конкретний запит цього користувача.
     // ForceReply не використовується, тому Telegram не відкриває Reply автоматично.
     if (fromId != null) {
@@ -596,18 +620,23 @@ private suspend fun handleMessage(
 
             if (names.isNotEmpty()) {
                 pendingAdd.remove(fromId)
-                database.addChildren(
-                    date,
-                    names,
-                    cleanupHistory = testDateTime == null
-                )
-                updateListMessage(client, token, database, date)
+                val added = if (
+                    database.getListStatus(date) == "OPEN" &&
+                    botNow().toLocalTime().isBefore(database.getCloseTime())
+                ) {
+                    database.addChildren(
+                        date,
+                        names,
+                        cleanupHistory = testDateTime == null
+                    )
+                } else 0
+                if (added > 0) updateListMessage(client, token, database, date)
                 editMessage(
                     client,
                     token,
                     chatId,
                     pending.promptMessageId,
-                    "Дитину додано до списку.",
+                    if (added > 0) "Дитину додано до списку." else "Голосування вже завершено. Зміни не внесено.",
                     "{\"inline_keyboard\":[]}"
                 )
                 return
@@ -790,7 +819,7 @@ private suspend fun handleMessage(
                 client,
                 token,
                 chatId,
-                DEFAULT_PROMPT + " Відповідайте на це повідомлення."
+                "$DEFAULT_PROMPT Відповідайте на це повідомлення."
             )
         }
 
@@ -923,6 +952,30 @@ private suspend fun handleMessage(
             )
         }
 
+        "/delete" -> {
+            if (fromId != adminId) return
+
+            if (repliedMessageId == null) {
+                sendMessage(
+                    client,
+                    token,
+                    chatId,
+                    "Відповідайте командою /delete на повідомлення, яке потрібно видалити."
+                )
+                return
+            }
+
+            telegramRequest(
+                client,
+                token,
+                "deleteMessage",
+                mapOf(
+                    "chat_id" to chatId.toString(),
+                    "message_id" to repliedMessageId.toString()
+                )
+            )
+        }
+
         "/pause" -> {
             if (fromId != adminId) return
 
@@ -991,117 +1044,132 @@ private suspend fun handleCallback(
     client: HttpClient,
     token: String,
     database: Database,
-    callback: JsonObject
+    callback: JsonObject,
+    adminId: Long
 ) {
     val callbackId = callback["id"]?.jsonPrimitive?.content ?: return
     val data = callback["data"]?.jsonPrimitive?.content ?: return
     val message = callback["message"]?.jsonObject ?: return
     val chatId = message["chat"]?.jsonObject?.get("id")?.jsonPrimitive?.long ?: return
     val messageId = message["message_id"]?.jsonPrimitive?.long ?: return
+    val userId = callback["from"]?.jsonObject?.get("id")?.jsonPrimitive?.long ?: return
     val date = today()
-
     answerCallback(client, token, callbackId)
 
-    if (database.getListStatus(date) != "OPEN") {
-        sendMessage(client, token, chatId, "Список уже закрито. Зміни більше не приймаються.")
+    // Редагування після закриття доступне лише адміністратору та /setrecipient.
+    if (data.startsWith("edu_")) {
+        if (!isEducator(userId, database, adminId) || chatId != userId) {
+            sendMessage(client, token, chatId, "Ця дія доступна лише вихователям.")
+            return
+        }
+        if (!isEducatorEditingAllowed(date, database)) {
+            sendMessage(client, token, chatId, "Час редагування списку завершено.")
+            updateEducatorMessages(client, token, database, date)
+            return
+        }
+        when {
+            data == "edu_add" -> {
+                val response = sendMessage(client, token, chatId,
+                    "Надішліть ім'я дитини у відповідь на це повідомлення. Кілька імен — кожне з нового рядка.",
+                    buildJsonObject { put("inline_keyboard", buildJsonArray { add(buildJsonArray {
+                        add(buildJsonObject { put("text", "✖️ Скасувати"); put("callback_data", "edu_add_cancel") })
+                    }) }) }.toString())
+                val promptId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
+                if (promptId != null) pendingEducatorAdd[userId] = PendingAdd(chatId, promptId,
+                    System.currentTimeMillis() + ADD_TIMEOUT_MILLIS)
+            }
+            data == "edu_add_cancel" -> {
+                val pending = pendingEducatorAdd[userId]
+                if (pending != null && pending.chatId == chatId) {
+                    pendingEducatorAdd.remove(userId)
+                    editMessage(client, token, chatId, pending.promptMessageId, "Додавання скасовано.", "{\"inline_keyboard\":[]}")
+                }
+            }
+            data == "edu_del_open" || data.startsWith("edu_del_page:") -> {
+                val children = database.getChildren(date)
+                val page = if (data.startsWith("edu_del_page:")) data.substringAfter(":").toIntOrNull() ?: 0 else 0
+                val pageCount = maxOf(1, (children.size + DELETE_PAGE_SIZE - 1) / DELETE_PAGE_SIZE)
+                val safePage = page.coerceIn(0, pageCount - 1)
+                val subset = children.drop(safePage * DELETE_PAGE_SIZE).take(DELETE_PAGE_SIZE)
+                val keyboard = buildJsonArray {
+                    subset.chunked(2).forEach { pair -> add(buildJsonArray { pair.forEach { child ->
+                        add(buildJsonObject { put("text", child.name); put("callback_data", "edu_del_pick:${child.id}") })
+                    } }) }
+                    if (pageCount > 1) add(buildJsonArray {
+                        if (safePage > 0) add(buildJsonObject { put("text", "⬅️"); put("callback_data", "edu_del_page:${safePage-1}") })
+                        add(buildJsonObject { put("text", "${safePage+1}/$pageCount"); put("callback_data", "edu_del_page:$safePage") })
+                        if (safePage < pageCount-1) add(buildJsonObject { put("text", "➡️"); put("callback_data", "edu_del_page:${safePage+1}") })
+                    })
+                    add(buildJsonArray { add(buildJsonObject { put("text", "↩️ Назад"); put("callback_data", "edu_del_back") }) })
+                }
+                editMessage(client, token, chatId, messageId,
+                    if (children.isEmpty()) "У списку поки немає дітей." else "Оберіть дитину для видалення (${children.size}):\nСторінка ${safePage+1} з $pageCount",
+                    buildJsonObject { put("inline_keyboard", keyboard) }.toString())
+            }
+            data.startsWith("edu_del_pick:") -> {
+                val childId = data.substringAfter(":").toLongOrNull() ?: return
+                val child = database.getChildren(date).find { it.id == childId } ?: return
+                val keyboard = buildJsonObject { put("inline_keyboard", buildJsonArray { add(buildJsonArray {
+                    add(buildJsonObject { put("text", "Так, видалити"); put("callback_data", "edu_del_confirm:$childId") })
+                    add(buildJsonObject { put("text", "Скасувати"); put("callback_data", "edu_del_open") })
+                }) }) }.toString()
+                editMessage(client, token, chatId, messageId, "Видалити ${child.name}?", keyboard)
+            }
+            data.startsWith("edu_del_confirm:") -> {
+                val childId = data.substringAfter(":").toLongOrNull() ?: return
+                database.removeChildAfterClose(date, childId)
+                updateListMessage(client, token, database, date)
+                updateEducatorMessages(client, token, database, date)
+            }
+            data == "edu_del_back" -> {
+                editMessage(client, token, chatId, messageId, renderEducatorList(date, database),
+                    createEducatorKeyboard(database.getChildren(date), isEducatorEditingAllowed(date, database)))
+            }
+            data == "edu_finalize" -> {
+                finalizeEducatorEditing(client, token, database, date)
+            }
+        }
+        return
+    }
+
+    // Батьківські кнопки працюють лише до часу закриття голосування.
+    if (database.getListStatus(date) != "OPEN" || !botNow().toLocalTime().isBefore(database.getCloseTime())) {
+        sendMessage(client, token, chatId, "Голосування вже завершено. Зміни більше не приймаються.")
         return
     }
 
     when {
         data == "add" -> {
-            val userId = callback["from"]
-                ?.jsonObject
-                ?.get("id")
-                ?.jsonPrimitive
-                ?.long
-
-            if (userId != null) {
-                val response = sendMessage(
-                    client,
-                    token,
-                    chatId,
-                    ADD_PROMPT,
-                    buildJsonObject {
-                        put("inline_keyboard", buildJsonArray {
-                            add(buildJsonArray {
-                                add(buildJsonObject {
-                                    put("text", "✖️ Скасувати")
-                                    put("callback_data", "add_cancel")
-                                })
-                            })
-                        })
-                    }.toString()
-                )
-
-                val promptMessageId = response["result"]
-                    ?.jsonObject
-                    ?.get("message_id")
-                    ?.jsonPrimitive
-                    ?.long
-
-                if (promptMessageId != null) {
-                    pendingAdd[userId] = PendingAdd(
-                        chatId = chatId,
-                        promptMessageId = promptMessageId,
-                        expiresAt = System.currentTimeMillis() + ADD_TIMEOUT_MILLIS
-                    )
-                }
-            }
+            val response = sendMessage(client, token, chatId, ADD_PROMPT,
+                buildJsonObject { put("inline_keyboard", buildJsonArray { add(buildJsonArray {
+                    add(buildJsonObject { put("text", "✖️ Скасувати"); put("callback_data", "add_cancel") })
+                }) }) }.toString())
+            val promptId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
+            if (promptId != null) pendingAdd[userId] = PendingAdd(chatId, promptId,
+                System.currentTimeMillis() + ADD_TIMEOUT_MILLIS)
         }
-
         data == "add_cancel" -> {
-            val userId = callback["from"]
-                ?.jsonObject
-                ?.get("id")
-                ?.jsonPrimitive
-                ?.long
-
-            val pending = userId?.let { pendingAdd[it] }
-            if (userId != null && pending != null && pending.chatId == chatId) {
+            val pending = pendingAdd[userId]
+            if (pending != null && pending.chatId == chatId) {
                 pendingAdd.remove(userId)
-                editMessage(
-                    client,
-                    token,
-                    chatId,
-                    pending.promptMessageId,
-                    "Додавання скасовано.",
-                    "{\"inline_keyboard\":[]}"
-                )
+                editMessage(client, token, chatId, pending.promptMessageId, "Додавання скасовано.", "{\"inline_keyboard\":[]}")
             }
         }
-
-        data == "del_open" -> {
-            showDeleteMenu(client, token, database, chatId, messageId)
-        }
-
-        data.startsWith("del_page:") -> {
-            val page = data.substringAfter(":").toIntOrNull() ?: 0
-            showDeleteMenu(client, token, database, chatId, messageId, page)
-        }
-
+        data == "del_open" -> showDeleteMenu(client, token, database, chatId, messageId)
+        data.startsWith("del_page:") -> showDeleteMenu(client, token, database, chatId, messageId,
+            data.substringAfter(":").toIntOrNull() ?: 0)
         data.startsWith("del_pick:") -> {
             val childId = data.substringAfter(":").toLongOrNull() ?: return
             val child = database.getChildren(date).find { it.id == childId } ?: return
-            editMessage(
-                client, token, chatId, messageId,
-                "Ви впевнені, що хочете видалити ${child.name}?",
-                createConfirmationKeyboard(childId)
-            )
+            editMessage(client, token, chatId, messageId, "Ви впевнені, що хочете видалити ${child.name}?", createConfirmationKeyboard(childId))
         }
-
-        data == "del_confirm" || data.startsWith("del_confirm:") -> {
+        data.startsWith("del_confirm:") -> {
             val childId = data.substringAfter(":").toLongOrNull() ?: return
             database.removeChild(date, childId)
             updateListMessage(client, token, database, date)
         }
-
-        data == "del_cancel" -> {
-            showDeleteMenu(client, token, database, chatId, messageId)
-        }
-
-        data == "del_back" -> {
-            updateListMessage(client, token, database, date)
-        }
+        data == "del_cancel" -> showDeleteMenu(client, token, database, chatId, messageId)
+        data == "del_back" -> updateListMessage(client, token, database, date)
     }
 }
 
@@ -1205,13 +1273,14 @@ fun main() = runBlocking {
                             client,
                             token,
                             database,
-                            callback
+                            callback,
+                            adminId
                         )
                     }
                 }
 
             } catch (e: Exception) {
-                println("Error: ${e::class.simpleName}")
+                println("Error: ${e.message}")
                 delay(3000.milliseconds)
             }
         }
