@@ -1,10 +1,9 @@
 package com.lunchbot
 
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.request.get
-import io.ktor.client.request.parameter
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.*
+import io.ktor.client.engine.cio.*
+import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -12,28 +11,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.boolean
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
-import kotlinx.serialization.json.put
-import java.text.Collator
+import kotlinx.serialization.json.*
 import java.time.DayOfWeek
 import java.time.LocalDate
-import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.LocalDateTime
+import java.time.format.DateTimeParseException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
+import kotlin.time.Duration.Companion.milliseconds
+import java.text.Collator
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.coroutines.coroutineContext
 
 private val json = Json {
     ignoreUnknownKeys = true
@@ -56,7 +46,7 @@ private val EDUCATOR_FINALIZE_TIME: LocalTime = LocalTime.of(18, 0)
 private data class PendingAdd(
     val chatId: Long,
     val promptMessageId: Long,
-    val isEducator: Boolean
+    val flow: AddFlow
 )
 
 // Єдиний стан очікування для батьків і вихователів: один активний запит на користувача.
@@ -70,12 +60,70 @@ private fun sortChildren(children: List<ChildEntry>): List<ChildEntry> {
     return children.sortedWith { a, b -> collator.compare(a.name, b.name) }
 }
 
+// Один формат очікування, але два різні контексти: груповий список і приватний список вихователя.
+private enum class AddFlow {
+    GROUP,
+    EDUCATOR_PRIVATE
+}
+
+private data class ChildNamesParseResult(
+    val names: List<String>? = null,
+    val error: String? = null
+)
+
+// Імена — лише текстові дані. Відхиляємо фрази, схожі на SQL/адміністративні команди.
+// Реальний захист БД від SQL-ін'єкцій забезпечують параметризовані запити в Database.kt.
+private val unsafeNameCommandPattern = Regex(
+    "(?iu)(?<![\\p{L}\\p{N}])(" +
+            "drop|delete|truncate|alter|create|insert|update|select|pragma|database|table|sql|sqlite_master|" +
+            "drop\\s+(database|table)|delete\\s+(from|database|table)|truncate(\\s+table)?|" +
+            "alter\\s+table|create\\s+table|insert\\s+into|update\\s+\\w+\\s+set|" +
+            "select\\s+.+\\s+from" +
+            ")(?![\\p{L}\\p{N}])" +
+            "|(?<![\\p{L}\\p{N}])(дроп[\\p{L}]*|видал[\\p{L}]*|удал[\\p{L}]*|знищ[\\p{L}]*)" +
+            "(?:\\s+[\\p{L}]+){0,2}\\s+(баз[ауы]|таблиц[\\p{L}]*)(?![\\p{L}\\p{N}])"
+)
+
+private val validChildNamePattern = Regex("^[\\p{L}\\p{M}]+(?:[ .’'ʼ-][\\p{L}\\p{M}]+)*$")
+private const val MAX_CHILD_NAME_LENGTH = 50
+private const val MAX_CHILDREN_PER_MESSAGE = 20
+private const val MAX_ADD_MESSAGE_LENGTH = 1200
+
+private fun parseChildNames(messageText: String): ChildNamesParseResult {
+    if (messageText.length > MAX_ADD_MESSAGE_LENGTH) {
+        return ChildNamesParseResult(error = "Повідомлення надто довге. Надішліть не більше $MAX_CHILDREN_PER_MESSAGE імен за раз.")
+    }
+
+    // Важливо: '\n' тут саме символ переносу рядка, а не два символи '\' та 'n'.
+    val names = messageText.split('\n', ';')
+        .map { it.trim().replace(Regex("\\s+"), " ") }
+        .filter { it.isNotBlank() }
+
+    if (names.isEmpty()) {
+        return ChildNamesParseResult(error = "Не знайдено жодного імені. Надішліть ім’я дитини окремим повідомленням.")
+    }
+    if (names.size > MAX_CHILDREN_PER_MESSAGE) {
+        return ChildNamesParseResult(error = "За одне повідомлення можна додати не більше $MAX_CHILDREN_PER_MESSAGE дітей.")
+    }
+    if (names.any { it.length > MAX_CHILD_NAME_LENGTH }) {
+        return ChildNamesParseResult(error = "Занадто довге ім’я. Максимум — $MAX_CHILD_NAME_LENGTH символів.")
+    }
+    if (names.any { unsafeNameCommandPattern.containsMatchIn(it) }) {
+        return ChildNamesParseResult(error = "Повідомлення схоже на команду, а не на ім’я дитини. Надішліть лише імена.")
+    }
+    if (names.any { !validChildNamePattern.matches(it) }) {
+        return ChildNamesParseResult(error = "В імені є недопустимі символи. Використовуйте літери, пробіли, дефіс або апостроф.")
+    }
+
+    return ChildNamesParseResult(names = names)
+}
+
 private suspend fun beginAdd(
     client: HttpClient,
     token: String,
     chatId: Long,
     userId: Long,
-    isEducator: Boolean
+    flow: AddFlow
 ) {
     // Повторне натискання замінює попередній запит цього користувача.
     val old = pendingAdds.remove(userId)
@@ -87,8 +135,8 @@ private suspend fun beginAdd(
         }
     }
 
-    val cancelData = if (isEducator) "edu_add_cancel" else "add_cancel"
-    val promptText = if (isEducator) {
+    val cancelData = if (flow == AddFlow.EDUCATOR_PRIVATE) "edu_add_cancel" else "add_cancel"
+    val promptText = if (flow == AddFlow.EDUCATOR_PRIVATE) {
         "Надішліть ім’я дитини окремим повідомленням у цей чат. Reply не потрібен. Кілька імен — кожне з нового рядка. Очікування — 2 хвилини."
     } else ADD_PROMPT
     val keyboard = buildJsonObject {
@@ -102,11 +150,11 @@ private suspend fun beginAdd(
     val response = sendMessage(client, token, chatId, promptText, keyboard)
     val promptId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
         ?: error("Could not get add prompt message ID")
-    val pending = PendingAdd(chatId, promptId, isEducator)
+    val pending = PendingAdd(chatId, promptId, flow)
     pendingAdds[userId] = pending
     addTimeoutJobs[userId] = timeoutScope.launch {
         val thisJob = coroutineContext[Job]
-        delay(ADD_TIMEOUT_MILLIS.milliseconds)
+        delay(ADD_TIMEOUT_MILLIS)
         if (pendingAdds.remove(userId, pending)) {
             runCatching {
                 editMessage(client, token, chatId, promptId,
@@ -516,6 +564,12 @@ private suspend fun showList(
 private fun isEducator(userId: Long, database: Database, adminId: Long): Boolean =
     userId == adminId || userId in database.getAdditionalRecipients()
 
+// У групі всі учасники, включно з вихователем, мають однакові права до закриття голосування.
+private fun isGroupListEditingAllowed(date: LocalDate, database: Database): Boolean =
+    database.getListStatus(date) == "OPEN" &&
+            botNow().toLocalTime().isBefore(database.getCloseTime())
+
+// Приватний інтерфейс вихователя призначений для другого етапу — після закриття голосування.
 private fun isEducatorEditingAllowed(date: LocalDate, database: Database): Boolean =
     database.getListStatus(date) == "CLOSED" &&
             !database.isEducatorFinalized(date) &&
@@ -671,32 +725,44 @@ private suspend fun handleMessage(
     if (fromId != null) {
         val pending = pendingAdds[fromId]
         if (pending != null && pending.chatId == chatId && !text.startsWith("/")) {
-            val names = text.split("\n", ";")
-                .map { it.trim().replace(Regex("\\s+"), " ") }
-                .filter { it.isNotBlank() }
+            val parsed = parseChildNames(text)
+            val names = parsed.names
+            if (names == null) {
+                sendMessage(
+                    client,
+                    token,
+                    chatId,
+                    "${parsed.error ?: "Не вдалося розпізнати імена."} Запит ще активний — можете спробувати знову."
+                )
+                return
+            }
 
-            if (names.isNotEmpty() && pendingAdds.remove(fromId, pending)) {
+            if (pendingAdds.remove(fromId, pending)) {
                 addTimeoutJobs.remove(fromId)?.cancel()
-                val added = if (pending.isEducator) {
-                    if (isEducator(fromId, database, adminId) && isEducatorEditingAllowed(date, database)) {
-                        database.addChildrenAfterClose(date, names)
-                    } else 0
-                } else {
-                    if (database.getListStatus(date) == "OPEN" &&
-                        botNow().toLocalTime().isBefore(database.getCloseTime())) {
-                        database.addChildren(date, names, cleanupHistory = testDateTime == null)
-                    } else 0
+                val added = when (pending.flow) {
+                    AddFlow.GROUP -> {
+                        // У груповому чаті батьки та вихователь мають однакові права до часу закриття.
+                        if (isGroupListEditingAllowed(date, database)) {
+                            database.addChildren(date, names, cleanupHistory = testDateTime == null)
+                        } else 0
+                    }
+                    AddFlow.EDUCATOR_PRIVATE -> {
+                        if (isEducator(fromId, database, adminId) && isEducatorEditingAllowed(date, database)) {
+                            database.addChildrenAfterClose(date, names)
+                        } else 0
+                    }
                 }
 
                 if (added > 0) {
                     updateListMessage(client, token, database, date)
-                    if (pending.isEducator) updateEducatorMessages(client, token, database, date)
+                    if (pending.flow == AddFlow.EDUCATOR_PRIVATE) {
+                        updateEducatorMessages(client, token, database, date)
+                    }
                 }
                 val resultText = when {
                     added > 0 -> "✅ Додано дітей: $added."
-                    pending.isEducator && !isEducatorEditingAllowed(date, database) -> "Час редагування списку завершено. Зміни не внесено."
-                    !pending.isEducator && (database.getListStatus(date) != "OPEN" ||
-                        !botNow().toLocalTime().isBefore(database.getCloseTime())) -> "Голосування вже завершено. Зміни не внесено."
+                    pending.flow == AddFlow.EDUCATOR_PRIVATE && !isEducatorEditingAllowed(date, database) -> "Час редагування списку завершено. Зміни не внесено."
+                    pending.flow == AddFlow.GROUP && !isGroupListEditingAllowed(date, database) -> "Голосування вже завершено. Зміни не внесено."
                     else -> "Жодної нової дитини не додано. Можливо, усі імена вже є у списку."
                 }
                 editMessage(client, token, chatId, pending.promptMessageId, resultText, "{\"inline_keyboard\":[]}")
@@ -1130,7 +1196,7 @@ private suspend fun handleCallback(
         }
         when {
             data == "edu_add" -> {
-                beginAdd(client, token, chatId, userId, isEducator = true)
+                beginAdd(client, token, chatId, userId, flow = AddFlow.EDUCATOR_PRIVATE)
             }
             data == "edu_add_cancel" -> {
                 cancelAdd(client, token, chatId, userId)
@@ -1188,7 +1254,7 @@ private suspend fun handleCallback(
         return
     }
 
-    // Батьківські кнопки працюють лише до часу закриття голосування.
+    // Спільні кнопки групи однакові для батьків і вихователя; працюють до часу закриття голосування.
     if (database.getListStatus(date) != "OPEN" || !botNow().toLocalTime().isBefore(database.getCloseTime())) {
         sendMessage(client, token, chatId, "Голосування вже завершено. Зміни більше не приймаються.")
         return
@@ -1196,7 +1262,7 @@ private suspend fun handleCallback(
 
     when {
         data == "add" -> {
-            beginAdd(client, token, chatId, userId, isEducator = false)
+            beginAdd(client, token, chatId, userId, flow = AddFlow.GROUP)
         }
         data == "del_open" -> showDeleteMenu(client, token, database, chatId, messageId)
         data.startsWith("del_page:") -> showDeleteMenu(client, token, database, chatId, messageId,
