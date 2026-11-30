@@ -17,6 +17,7 @@ class Database(
 
     private lateinit var connection: Connection
 
+    @Synchronized
     fun initialize() {
         connection = DriverManager.getConnection("jdbc:sqlite:$filePath")
 
@@ -191,6 +192,7 @@ class Database(
     }
 
     // Створення списку з перенесенням даних з останнього закритого списку
+    @Synchronized
     fun createDailyList(date: LocalDate, cleanupHistory: Boolean = true): Long {
         connection.autoCommit = false
 
@@ -298,6 +300,7 @@ class Database(
         }
     }
 
+    @Synchronized
     fun cleanupHistory(date: LocalDate) {
         connection.autoCommit = false
         try {
@@ -371,43 +374,32 @@ class Database(
         }
     }
 
+    @Synchronized
     fun addChildren(
         date: LocalDate,
         names: List<String>,
         cleanupHistory: Boolean = true
     ): Int {
         val listId = createDailyList(date, cleanupHistory)
-
         if (!isListOpen(listId)) return 0
 
         var addedCount = 0
-
         connection.prepareStatement(
             """
             INSERT OR IGNORE INTO children_entries (
-                daily_list_id,
-                name,
-                normalized_name
-            )
-            VALUES (?, ?, ?)
+                daily_list_id, name, normalized_name
+            ) VALUES (?, ?, ?)
             """.trimIndent()
         ).use { statement ->
-
             for (rawName in names) {
-                val name = rawName
-                    .trim()
-                    .replace(Regex("\\s+"), " ")
-
+                val name = rawName.trim().replace(Regex("\\s+"), " ")
                 if (name.isBlank()) continue
-
                 statement.setLong(1, listId)
                 statement.setString(2, name)
                 statement.setString(3, normalizeName(name))
-
                 addedCount += statement.executeUpdate()
             }
         }
-
         return addedCount
     }
 
@@ -444,6 +436,7 @@ class Database(
         return getChildren(date).size
     }
 
+    @Synchronized
     fun removeChild(
         date: LocalDate,
         childId: Long
@@ -465,31 +458,47 @@ class Database(
     }
 
     // Додавання дитини вихователем після закриття батьківського голосування.
+    @Synchronized
     fun addChildrenAfterClose(date: LocalDate, names: List<String>): Int {
-        val listId = getDailyListId(date) ?: return 0
-        if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) return 0
-
-        var addedCount = 0
-        connection.prepareStatement(
-            """
-            INSERT OR IGNORE INTO children_entries (
-                daily_list_id, name, normalized_name
-            ) VALUES (?, ?, ?)
-            """.trimIndent()
-        ).use { statement ->
-            for (rawName in names) {
-                val name = rawName.trim().replace(Regex("\\s+"), " ")
-                if (name.isBlank()) continue
-                statement.setLong(1, listId)
-                statement.setString(2, name)
-                statement.setString(3, normalizeName(name))
-                addedCount += statement.executeUpdate()
+        connection.autoCommit = false
+        try {
+            val listId = getDailyListId(date) ?: run {
+                connection.commit()
+                return 0
             }
+            if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) {
+                connection.commit()
+                return 0
+            }
+
+            var addedCount = 0
+            connection.prepareStatement(
+                """
+                INSERT OR IGNORE INTO children_entries (daily_list_id, name, normalized_name)
+                VALUES (?, ?, ?)
+                """.trimIndent()
+            ).use { statement ->
+                for (rawName in names) {
+                    val name = rawName.trim().replace(Regex("\\s+"), " ")
+                    if (name.isBlank()) continue
+                    statement.setLong(1, listId)
+                    statement.setString(2, name)
+                    statement.setString(3, normalizeName(name))
+                    addedCount += statement.executeUpdate()
+                }
+            }
+            connection.commit()
+            return addedCount
+        } catch (e: Exception) {
+            connection.rollback()
+            throw e
+        } finally {
+            connection.autoCommit = true
         }
-        return addedCount
     }
 
     // Видалення дитини вихователем після закриття батьківського голосування.
+    @Synchronized
     fun removeChildAfterClose(date: LocalDate, childId: Long): Boolean {
         val listId = getDailyListId(date) ?: return false
         if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) return false
@@ -513,6 +522,7 @@ class Database(
         }
     }
 
+    @Synchronized
     fun finalizeEducatorList(date: LocalDate): Boolean {
         connection.prepareStatement(
             "UPDATE daily_lists SET educator_finalized = 1 WHERE list_date = ? AND status = 'CLOSED' AND educator_finalized = 0"
@@ -560,6 +570,7 @@ class Database(
         }
     }
 
+    @Synchronized
     fun closeDailyList(date: LocalDate): Boolean {
         connection.prepareStatement(
             """
@@ -667,6 +678,7 @@ class Database(
     }
 
     // Початковий список дітей
+    @Synchronized
     fun setDefaultChildren(names: List<String>): Int {
         connection.autoCommit = false
 
