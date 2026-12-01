@@ -191,7 +191,8 @@ class Database(
             .lowercase(Locale.ROOT)
     }
 
-    // Створення списку з перенесенням даних з останнього закритого списку
+    // Створення списку з перенесенням даних
+    // з останнього фінального списку вихователя.
     @Synchronized
     fun createDailyList(date: LocalDate, cleanupHistory: Boolean = true): Long {
         connection.autoCommit = false
@@ -221,8 +222,7 @@ class Database(
                 }
             }
 
-            // Якщо список уже існує, не переносимо записи повторно,
-            // але за потреби все одно очищуємо застарілу історію.
+            // Якщо список уже існує, не переносимо записи повторно.
             if (inserted == 0) {
                 if (cleanupHistory) {
                     cleanupDailyHistory(date, listId)
@@ -231,11 +231,12 @@ class Database(
                 return listId
             }
 
-            // Пошук останнього успішно закритого списку
+            // Шукаємо останній фінальний список вихователя.
             val previousListId = connection.prepareStatement(
                 """
                 SELECT id FROM daily_lists
                 WHERE status = 'CLOSED'
+                  AND educator_finalized = 1
                   AND list_date < ?
                 ORDER BY list_date DESC
                 LIMIT 1
@@ -266,7 +267,8 @@ class Database(
                     it.executeUpdate()
                 }
             } else {
-                // Якщо закритих списків ще немає, використовуємо початковий список
+                // Якщо фінальних списків ще немає,
+                // використовуємо початковий список.
                 connection.prepareStatement(
                     """
                     INSERT INTO children_entries (
@@ -283,8 +285,6 @@ class Database(
                 }
             }
 
-            // Зберігаємо лише поточний список і останній закритий список,
-            // якщо поточний список ще відкритий.
             if (cleanupHistory) {
                 cleanupDailyHistory(date, listId)
             }
@@ -323,26 +323,31 @@ class Database(
         }
     }
 
+    // Зберігаємо поточний список і попередній фінальний список.
+    // Після фіналізації поточного попередній більше не потрібен.
     private fun cleanupDailyHistory(date: LocalDate, currentListId: Long?) {
-        val currentStatus = currentListId?.let { listId ->
+        val currentFinalized = currentListId?.let { listId ->
             connection.prepareStatement(
-                "SELECT status FROM daily_lists WHERE id = ?"
+                "SELECT educator_finalized FROM daily_lists WHERE id = ?"
             ).use { statement ->
                 statement.setLong(1, listId)
                 statement.executeQuery().use { result ->
-                    if (result.next()) result.getString("status") else null
+                    result.next() && result.getInt("educator_finalized") == 1
                 }
             }
-        }
+        } ?: false
 
         val idsToKeep = mutableListOf<Long>()
         currentListId?.let(idsToKeep::add)
 
-        if (currentStatus != "CLOSED") {
-            val lastClosedListId = connection.prepareStatement(
+        // Поки поточний список не фіналізований,
+        // сохраняємо попередній фінальний список для порівняння.
+        if (currentListId != null && !currentFinalized) {
+            val previousFinalListId = connection.prepareStatement(
                 """
                 SELECT id FROM daily_lists
                 WHERE status = 'CLOSED'
+                  AND educator_finalized = 1
                   AND list_date < ?
                 ORDER BY list_date DESC
                 LIMIT 1
@@ -353,7 +358,8 @@ class Database(
                     if (result.next()) result.getLong("id") else null
                 }
             }
-            lastClosedListId?.let(idsToKeep::add)
+
+            previousFinalListId?.let(idsToKeep::add)
         }
 
         if (idsToKeep.isEmpty()) {
@@ -364,6 +370,7 @@ class Database(
         }
 
         val placeholders = idsToKeep.joinToString(",") { "?" }
+
         connection.prepareStatement(
             "DELETE FROM daily_lists WHERE id NOT IN ($placeholders)"
         ).use { statement ->
@@ -384,6 +391,7 @@ class Database(
         if (!isListOpen(listId)) return 0
 
         var addedCount = 0
+
         connection.prepareStatement(
             """
             INSERT OR IGNORE INTO children_entries (
@@ -394,12 +402,14 @@ class Database(
             for (rawName in names) {
                 val name = rawName.trim().replace(Regex("\\s+"), " ")
                 if (name.isBlank()) continue
+
                 statement.setLong(1, listId)
                 statement.setString(2, name)
                 statement.setString(3, normalizeName(name))
                 addedCount += statement.executeUpdate()
             }
         }
+
         return addedCount
     }
 
@@ -430,6 +440,34 @@ class Database(
         }
 
         return resultList
+    }
+
+    // Діти з попереднього фінального списку.
+    // Використовується для порівняння в особистому повідомленні вихователя.
+    fun getPreviousFinalizedChildren(date: LocalDate): List<String> {
+        val names = mutableListOf<String>()
+
+        connection.prepareStatement(
+            """
+            SELECT ce.name
+            FROM children_entries ce
+            JOIN daily_lists dl ON ce.daily_list_id = dl.id
+            WHERE dl.status = 'CLOSED'
+              AND dl.educator_finalized = 1
+              AND dl.list_date < ?
+            ORDER BY ce.id
+            """.trimIndent()
+        ).use {
+            it.setString(1, date.toString())
+
+            it.executeQuery().use { result ->
+                while (result.next()) {
+                    names.add(result.getString("name"))
+                }
+            }
+        }
+
+        return names
     }
 
     fun getChildrenCount(date: LocalDate): Int {
@@ -466,29 +504,36 @@ class Database(
                 connection.commit()
                 return 0
             }
+
             if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) {
                 connection.commit()
                 return 0
             }
 
             var addedCount = 0
+
             connection.prepareStatement(
                 """
-                INSERT OR IGNORE INTO children_entries (daily_list_id, name, normalized_name)
+                INSERT OR IGNORE INTO children_entries (
+                    daily_list_id, name, normalized_name
+                )
                 VALUES (?, ?, ?)
                 """.trimIndent()
             ).use { statement ->
                 for (rawName in names) {
                     val name = rawName.trim().replace(Regex("\\s+"), " ")
                     if (name.isBlank()) continue
+
                     statement.setLong(1, listId)
                     statement.setString(2, name)
                     statement.setString(3, normalizeName(name))
                     addedCount += statement.executeUpdate()
                 }
             }
+
             connection.commit()
             return addedCount
+
         } catch (e: Exception) {
             connection.rollback()
             throw e
@@ -501,9 +546,16 @@ class Database(
     @Synchronized
     fun removeChildAfterClose(date: LocalDate, childId: Long): Boolean {
         val listId = getDailyListId(date) ?: return false
-        if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) return false
+
+        if (getListStatus(date) != "CLOSED" || isEducatorFinalized(date)) {
+            return false
+        }
+
         connection.prepareStatement(
-            "DELETE FROM children_entries WHERE id = ? AND daily_list_id = ?"
+            """
+            DELETE FROM children_entries
+            WHERE id = ? AND daily_list_id = ?
+            """.trimIndent()
         ).use {
             it.setLong(1, childId)
             it.setLong(2, listId)
@@ -513,22 +565,58 @@ class Database(
 
     fun isEducatorFinalized(date: LocalDate): Boolean {
         connection.prepareStatement(
-            "SELECT educator_finalized FROM daily_lists WHERE list_date = ?"
+            """
+            SELECT educator_finalized FROM daily_lists
+            WHERE list_date = ?
+            """.trimIndent()
         ).use {
             it.setString(1, date.toString())
+
             it.executeQuery().use { result ->
                 return result.next() && result.getInt("educator_finalized") == 1
             }
         }
     }
 
+    // Фіналізація поточного списку.
+    // Після цього попередній фінальний список видаляється.
     @Synchronized
     fun finalizeEducatorList(date: LocalDate): Boolean {
-        connection.prepareStatement(
-            "UPDATE daily_lists SET educator_finalized = 1 WHERE list_date = ? AND status = 'CLOSED' AND educator_finalized = 0"
-        ).use {
-            it.setString(1, date.toString())
-            return it.executeUpdate() > 0
+        connection.autoCommit = false
+
+        try {
+            val updated = connection.prepareStatement(
+                """
+                UPDATE daily_lists
+                SET educator_finalized = 1
+                WHERE list_date = ?
+                  AND status = 'CLOSED'
+                  AND educator_finalized = 0
+                """.trimIndent()
+            ).use {
+                it.setString(1, date.toString())
+                it.executeUpdate()
+            }
+
+            if (updated == 0) {
+                connection.commit()
+                return false
+            }
+
+            val currentListId = getDailyListId(date)
+
+            // Тепер поточний список є новим фінальним.
+            // Попередній фінальний список більше не нужен.
+            cleanupDailyHistory(date, currentListId)
+
+            connection.commit()
+            return true
+
+        } catch (e: Exception) {
+            connection.rollback()
+            throw e
+        } finally {
+            connection.autoCommit = true
         }
     }
 
@@ -537,7 +625,8 @@ class Database(
             """
             INSERT INTO educator_list_messages (list_date, chat_id, message_id)
             VALUES (?, ?, ?)
-            ON CONFLICT(list_date, chat_id) DO UPDATE SET message_id = excluded.message_id
+            ON CONFLICT(list_date, chat_id)
+            DO UPDATE SET message_id = excluded.message_id
             """.trimIndent()
         ).use {
             it.setString(1, date.toString())
@@ -549,24 +638,45 @@ class Database(
 
     fun getEducatorMessages(date: LocalDate): List<Pair<Long, Long>> {
         val messages = mutableListOf<Pair<Long, Long>>()
+
         connection.prepareStatement(
-            "SELECT chat_id, message_id FROM educator_list_messages WHERE list_date = ?"
+            """
+            SELECT chat_id, message_id
+            FROM educator_list_messages
+            WHERE list_date = ?
+            """.trimIndent()
         ).use {
             it.setString(1, date.toString())
+
             it.executeQuery().use { result ->
-                while (result.next()) messages.add(Pair(result.getLong("chat_id"), result.getLong("message_id")))
+                while (result.next()) {
+                    messages.add(
+                        Pair(
+                            result.getLong("chat_id"),
+                            result.getLong("message_id")
+                        )
+                    )
+                }
             }
         }
+
         return messages
     }
 
     fun getEducatorMessage(date: LocalDate, chatId: Long): Long? {
         connection.prepareStatement(
-            "SELECT message_id FROM educator_list_messages WHERE list_date = ? AND chat_id = ?"
+            """
+            SELECT message_id
+            FROM educator_list_messages
+            WHERE list_date = ? AND chat_id = ?
+            """.trimIndent()
         ).use {
             it.setString(1, date.toString())
             it.setLong(2, chatId)
-            it.executeQuery().use { result -> return if (result.next()) result.getLong("message_id") else null }
+
+            it.executeQuery().use { result ->
+                return if (result.next()) result.getLong("message_id") else null
+            }
         }
     }
 
@@ -633,7 +743,7 @@ class Database(
         }
     }
 
-    // Збереження основного повідомлення Telegram
+    // Збереження основного повідомлення Telegram.
     fun saveTelegramMessage(
         date: LocalDate,
         chatId: Long,
@@ -677,7 +787,7 @@ class Database(
         }
     }
 
-    // Початковий список дітей
+    // Початковий список дітей.
     @Synchronized
     fun setDefaultChildren(names: List<String>): Int {
         connection.autoCommit = false
@@ -738,7 +848,7 @@ class Database(
         return names
     }
 
-    // Керування паузою бота
+    // Керування паузою бота.
     fun setPaused(paused: Boolean) {
         connection.prepareStatement(
             """
@@ -762,7 +872,7 @@ class Database(
         }
     }
 
-    // Час публікації та закриття щоденного списку
+    // Час публікації та закриття щоденного списку.
     fun setScheduleTimes(startTime: LocalTime, closeTime: LocalTime) {
         connection.prepareStatement(
             """
@@ -777,22 +887,32 @@ class Database(
         }
     }
 
-    fun getStartTime(): LocalTime = getScheduleTime("start_time", LocalTime.of(7, 0))
+    fun getStartTime(): LocalTime =
+        getScheduleTime("start_time", LocalTime.of(7, 0))
 
-    fun getCloseTime(): LocalTime = getScheduleTime("close_time", LocalTime.of(9, 20))
+    fun getCloseTime(): LocalTime =
+        getScheduleTime("close_time", LocalTime.of(9, 20))
 
-    private fun getScheduleTime(column: String, default: LocalTime): LocalTime {
+    private fun getScheduleTime(
+        column: String,
+        default: LocalTime
+    ): LocalTime {
         require(column == "start_time" || column == "close_time")
+
         connection.createStatement().use {
-            it.executeQuery("SELECT $column FROM bot_settings WHERE id = 1").use { result ->
+            it.executeQuery(
+                "SELECT $column FROM bot_settings WHERE id = 1"
+            ).use { result ->
                 if (!result.next()) return default
-                return runCatching { LocalTime.parse(result.getString(column)) }
-                    .getOrDefault(default)
+
+                return runCatching {
+                    LocalTime.parse(result.getString(column))
+                }.getOrDefault(default)
             }
         }
     }
 
-    // Чат для публікації списків
+    // Чат для публікації списків.
     fun setTargetChatId(chatId: Long) {
         connection.prepareStatement(
             """
@@ -820,7 +940,7 @@ class Database(
         }
     }
 
-    // Додаткові отримувачі підсумкового звіту
+    // Додаткові отримувачі підсумкового звіту.
     fun addAdditionalRecipients(chatIds: List<Long>): Int {
         var addedCount = 0
 
@@ -844,7 +964,11 @@ class Database(
 
         connection.createStatement().use { statement ->
             statement.executeQuery(
-                "SELECT chat_id FROM additional_recipients ORDER BY created_at, chat_id"
+                """
+                SELECT chat_id
+                FROM additional_recipients
+                ORDER BY created_at, chat_id
+                """.trimIndent()
             ).use { result ->
                 while (result.next()) {
                     recipients.add(result.getLong("chat_id"))
@@ -870,6 +994,7 @@ class Database(
         ).use { statement ->
             statement.setString(1, date.toString())
             statement.setLong(2, chatId)
+
             statement.executeQuery().use { result ->
                 return result.next()
             }
@@ -879,7 +1004,9 @@ class Database(
     fun markRecipientNotified(date: LocalDate, chatId: Long) {
         connection.prepareStatement(
             """
-            INSERT OR IGNORE INTO recipient_notifications (list_date, recipient_chat_id)
+            INSERT OR IGNORE INTO recipient_notifications (
+                list_date, recipient_chat_id
+            )
             VALUES (?, ?)
             """.trimIndent()
         ).use {
@@ -889,7 +1016,7 @@ class Database(
         }
     }
 
-    // Контроль надсилання підсумкового звіту
+    // Контроль надсилання підсумкового звіту.
     fun isAdminNotified(date: LocalDate): Boolean {
         connection.prepareStatement(
             """
