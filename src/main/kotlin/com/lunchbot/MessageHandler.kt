@@ -83,10 +83,15 @@ internal suspend fun handleMessage(
                     }
                 }
 
-                if (added > 0) {
-                    val actuallyAdded = database.getChildren(date)
+                val actuallyAdded = if (added > 0) {
+                    database.getChildren(date)
                         .map { it.name }
                         .filter { it !in beforeNames }
+                } else {
+                    emptyList()
+                }
+
+                if (added > 0) {
                     actuallyAdded.forEach {
                         database.recordActivity(date, "ADD", it, actor)
                     }
@@ -94,17 +99,9 @@ internal suspend fun handleMessage(
                     // не дозволив його редагувати, нове повідомлення зі списком не створюємо.
                     // Особисті списки вихователів усе одно синхронізуємо.
                     syncChangedList(client, token, database, date)
-                    val groupChatId = if (pending.flow == AddFlow.GROUP) chatId
-                    else database.getTargetChatId()
-                    if (groupChatId != null && actuallyAdded.isNotEmpty()) {
-                        sendMessage(
-                            client, token, groupChatId,
-                            "➕ Додано до списку: ${actuallyAdded.joinToString(", ")}"
-                        )
-                    }
                 }
                 val resultText = when {
-                    added > 0 -> "✅ Додано дітей: $added."
+                    added > 0 -> "✅ Додано: ${actuallyAdded.joinToString(", ")}."
                     pending.flow == AddFlow.EDUCATOR_PRIVATE && !isEducatorEditingAllowed(
                         date,
                         database
@@ -610,8 +607,6 @@ internal suspend fun handleMessage(
 
         Розсилку обідніх списків призупинено.
         Нагадую заповнити списки на обід ${holidayDate.format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))}.
-
-        Нагадування про дні народження продовжуватимуть надходити.
         """.trimIndent()
             )
         }
