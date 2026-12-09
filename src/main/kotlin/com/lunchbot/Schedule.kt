@@ -6,6 +6,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 
 // Щоденне автоматичне створення, закриття та фіналізація списку.
+
+// Щоденне автоматичне створення, закриття та фіналізація списку.
 internal suspend fun processSchedule(
     client: HttpClient,
     token: String,
@@ -13,6 +15,19 @@ internal suspend fun processSchedule(
     adminId: Long
 ) {
     val date = today()
+    val holidaysUntil = database.getHolidaysUntil()
+
+    // Канікули: до вказаної дати включно списки не створюються.
+    // У саму дату завершення канікул робота відновлюється.
+    if (holidaysUntil != null) {
+        if (date.isBefore(holidaysUntil)) {
+            return
+        } else {
+            database.stopHolidays()
+            println("Holidays ended. Lunch schedule resumed.")
+        }
+    }
+
     if (isWeekend(date)) return
 
     val currentTime = botNow().toLocalTime()
@@ -21,16 +36,22 @@ internal suspend fun processSchedule(
     // Закриття та фіналізація не залежать від паузи, часу публікації
     // або наявності цільового групового чату.
     val existingStatus = database.getListStatus(date)
+
     if (existingStatus == "OPEN" && !currentTime.isBefore(closeTime)) {
         database.closeDailyList(date)
-        runCatching { updateListMessage(client, token, database, date) }
-            .onFailure { println("Could not update closed list: ${it.message}") }
+
+        runCatching {
+            updateListMessage(client, token, database, date)
+        }.onFailure {
+            println("Could not update closed list: ${it.message}")
+        }
     }
 
     if (database.getListStatus(date) == "CLOSED") {
         sendEducatorLists(client, token, database, date, adminId)
 
-        if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
+        if (
+            !currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
             !database.isEducatorFinalized(date)
         ) {
             finalizeEducatorEditing(client, token, database, date)
@@ -41,17 +62,31 @@ internal suspend fun processSchedule(
     if (currentTime.isBefore(database.getStartTime())) return
 
     val targetChatId = database.getTargetChatId() ?: return
-    database.createDailyList(date, cleanupHistory = testDateTime == null)
+
+    database.createDailyList(
+        date,
+        cleanupHistory = testDateTime == null
+    )
 
     if (database.getTelegramMessage(date) == null) {
         val children = sortChildren(database.getChildren(date))
         val closed = database.getListStatus(date) == "CLOSED"
+
         val response = sendMessage(
-            client, token, targetChatId, renderList(date, database),
+            client,
+            token,
+            targetChatId,
+            renderList(date, database),
             createListKeyboard(children, closed)
         )
-        val messageId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
+
+        val messageId = response["result"]
+            ?.jsonObject
+            ?.get("message_id")
+            ?.jsonPrimitive
+            ?.long
             ?: error("Could not get message ID")
+
         database.saveTelegramMessage(date, targetChatId, messageId)
     }
 
@@ -61,10 +96,12 @@ internal suspend fun processSchedule(
         updateListMessage(client, token, database, date)
         sendEducatorLists(client, token, database, date, adminId)
 
-        if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
+        if (
+            !currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
             !database.isEducatorFinalized(date)
         ) {
             finalizeEducatorEditing(client, token, database, date)
         }
     }
 }
+

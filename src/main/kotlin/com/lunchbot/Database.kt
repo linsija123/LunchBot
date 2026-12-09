@@ -170,6 +170,12 @@ class Database(
             "TEXT NOT NULL DEFAULT '09:20'"
         )
 
+        ensureColumn(
+            "bot_settings",
+            "holidays_until",
+            "TEXT"
+        )
+
         connection.createStatement().use {
             it.executeUpdate(
                 """
@@ -754,15 +760,19 @@ class Database(
     fun getListStatus(date: LocalDate): String? {
         connection.prepareStatement(
             """
-            SELECT status FROM daily_lists
-            WHERE list_date = ?
-            """.trimIndent()
+        SELECT status, educator_finalized
+        FROM daily_lists
+        WHERE list_date = ?
+        """.trimIndent()
         ).use {
             it.setString(1, date.toString())
 
             it.executeQuery().use { result ->
                 return if (result.next()) {
-                    result.getString("status")
+                    val status = result.getString("status")
+                    val finalized = result.getInt("educator_finalized") == 1
+
+                    "$status | ${if (finalized) "APPROVED" else "NOT APPROVED"}"
                 } else null
             }
         }
@@ -885,22 +895,6 @@ class Database(
         } finally {
             connection.autoCommit = true
         }
-    }
-
-    fun getDefaultChildren(): List<String> {
-        val names = mutableListOf<String>()
-
-        connection.createStatement().use {
-            it.executeQuery(
-                "SELECT name FROM default_children ORDER BY id"
-            ).use { result ->
-                while (result.next()) {
-                    names.add(result.getString("name"))
-                }
-            }
-        }
-
-        return names
     }
 
     // Керування паузою бота.
@@ -1040,63 +1034,39 @@ class Database(
         }
     }
 
-    fun isRecipientNotified(date: LocalDate, chatId: Long): Boolean {
+    @Synchronized
+    fun setHolidaysUntil(date: LocalDate) {
         connection.prepareStatement(
             """
-            SELECT 1 FROM recipient_notifications
-            WHERE list_date = ? AND recipient_chat_id = ?
-            """.trimIndent()
-        ).use { statement ->
-            statement.setString(1, date.toString())
-            statement.setLong(2, chatId)
+        UPDATE bot_settings
+        SET holidays_until = ?
+        WHERE id = 1
+        """.trimIndent()
+        ).use {
+            it.setString(1, date.toString())
+            it.executeUpdate()
+        }
+    }
 
-            statement.executeQuery().use { result ->
-                return result.next()
+    fun getHolidaysUntil(): LocalDate? {
+        connection.createStatement().use {
+            it.executeQuery(
+                "SELECT holidays_until FROM bot_settings WHERE id = 1"
+            ).use { result ->
+                if (!result.next()) return null
+
+                return result.getString("holidays_until")
+                    ?.let { value -> runCatching { LocalDate.parse(value) }.getOrNull() }
             }
         }
     }
 
-    fun markRecipientNotified(date: LocalDate, chatId: Long) {
-        connection.prepareStatement(
-            """
-            INSERT OR IGNORE INTO recipient_notifications (
-                list_date, recipient_chat_id
+    @Synchronized
+    fun stopHolidays() {
+        connection.createStatement().use {
+            it.executeUpdate(
+                "UPDATE bot_settings SET holidays_until = NULL WHERE id = 1"
             )
-            VALUES (?, ?)
-            """.trimIndent()
-        ).use {
-            it.setString(1, date.toString())
-            it.setLong(2, chatId)
-            it.executeUpdate()
-        }
-    }
-
-    // Контроль надсилання підсумкового звіту.
-    fun isAdminNotified(date: LocalDate): Boolean {
-        connection.prepareStatement(
-            """
-            SELECT admin_notified FROM daily_lists
-            WHERE list_date = ?
-            """.trimIndent()
-        ).use {
-            it.setString(1, date.toString())
-
-            it.executeQuery().use { result ->
-                return result.next() && result.getInt("admin_notified") == 1
-            }
-        }
-    }
-
-    fun markAdminNotified(date: LocalDate) {
-        connection.prepareStatement(
-            """
-            UPDATE daily_lists
-            SET admin_notified = 1
-            WHERE list_date = ?
-            """.trimIndent()
-        ).use {
-            it.setString(1, date.toString())
-            it.executeUpdate()
         }
     }
 

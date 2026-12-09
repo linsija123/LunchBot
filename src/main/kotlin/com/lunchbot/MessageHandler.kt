@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -94,7 +95,7 @@ internal suspend fun handleMessage(
                     // Особисті списки вихователів усе одно синхронізуємо.
                     syncChangedList(client, token, database, date)
                     val groupChatId = if (pending.flow == AddFlow.GROUP) chatId
-                        else database.getTargetChatId()
+                    else database.getTargetChatId()
                     if (groupChatId != null && actuallyAdded.isNotEmpty()) {
                         sendMessage(
                             client, token, groupChatId,
@@ -185,7 +186,12 @@ internal suspend fun handleMessage(
                 return
             }
             if (isGroupChat(message)) {
-                sendMessage(client, token, chatId, "Надішліть команду /log в особистому чаті з ботом.")
+                sendMessage(
+                    client,
+                    token,
+                    chatId,
+                    "Надішліть команду /log в особистому чаті з ботом."
+                )
                 return
             }
 
@@ -543,6 +549,111 @@ internal suspend fun handleMessage(
                 Часовий пояс: Europe/Tirane
                 """.trimIndent()
             )
+        }
+
+        "/holidays" -> {
+            if (fromId != adminId) {
+                sendMessage(
+                    client, token, chatId,
+                    "Ця команда доступна лише адміністратору."
+                )
+                return
+            }
+
+            if (isGroupChat(message)) {
+                sendMessage(
+                    client, token, chatId,
+                    "Надішліть команду /holidays в особистому чаті з ботом."
+                )
+                return
+            }
+
+            val rawDate = text.substringAfter(" ", "").trim()
+
+            if (rawDate.isBlank()) {
+                sendMessage(
+                    client, token, chatId,
+                    "Формат команди: /holidays 01.01.2027"
+                )
+                return
+            }
+
+            val holidayDate = try {
+                LocalDate.parse(
+                    rawDate,
+                    DateTimeFormatter.ofPattern("dd.MM.uuuu")
+                )
+            } catch (_: DateTimeParseException) {
+                sendMessage(
+                    client, token, chatId,
+                    "Не вдалося розпізнати дату. Формат: /holidays 01.01.2027"
+                )
+                return
+            }
+
+            if (holidayDate.isBefore(date)) {
+                sendMessage(
+                    client, token, chatId,
+                    "Дата завершення канікул не може бути в минулому."
+                )
+                return
+            }
+
+            database.setHolidaysUntil(holidayDate)
+
+            sendMessage(
+                client,
+                token,
+                chatId,
+                """
+        🏖 Бот іде на канікули!
+
+        Розсилку обідніх списків призупинено.
+        Нагадую заповнити списки на обід ${holidayDate.format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))}.
+
+        Нагадування про дні народження продовжуватимуть надходити.
+        """.trimIndent()
+            )
+        }
+
+        "/stopholidays" -> {
+            if (fromId != adminId) {
+                sendMessage(
+                    client, token, chatId,
+                    "Ця команда доступна лише адміністратору."
+                )
+                return
+            }
+
+            if (isGroupChat(message)) {
+                sendMessage(
+                    client, token, chatId,
+                    "Надішліть команду /stopholidays в особистому чаті з ботом."
+                )
+                return
+            }
+
+            if (database.getHolidaysUntil() == null) {
+                sendMessage(
+                    client, token, chatId,
+                    "Бот зараз не перебуває на канікулах."
+                )
+                return
+            }
+
+            database.stopHolidays()
+
+            sendMessage(
+                client,
+                token,
+                chatId,
+                """
+        ▶ Канікули завершено достроково!
+        Звичайний розклад обідніх списків відновлено.
+        """.trimIndent()
+            )
+
+            processSchedule(client, token, database, adminId)
         }
     }
 }
