@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
 
@@ -16,6 +17,7 @@ private val birthdayZone = ZoneId.of("Europe/Tirane")
 private data class BirthdayState(
     var monthlyListMonth: String? = null,
     val publishedBirthdays: MutableSet<String> = mutableSetOf(),
+    var lastGroupCheckDate: String? = null,
     var educatorReminderDate: String? = null,
     val educatorRecipientsSent: MutableSet<Long> = mutableSetOf()
 )
@@ -42,6 +44,8 @@ private fun readBirthdayState(path: Path): BirthdayState {
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                 ?.toMutableSet()
                 ?: mutableSetOf(),
+            lastGroupCheckDate =
+                json["lastGroupCheckDate"]?.jsonPrimitive?.contentOrNull,
             educatorReminderDate =
                 json["educatorReminderDate"]?.jsonPrimitive?.contentOrNull,
             educatorRecipientsSent = json["educatorRecipientsSent"]
@@ -51,7 +55,7 @@ private fun readBirthdayState(path: Path): BirthdayState {
                 ?: mutableSetOf()
         )
     } catch (e: Exception) {
-        println("Birthday state read error: ${e.message}")
+        println("Помилка читання стану днів народження: ${e.message}")
         BirthdayState()
     }
 }
@@ -60,14 +64,25 @@ private fun writeBirthdayState(path: Path, state: BirthdayState) {
     path.parent?.let { Files.createDirectories(it) }
 
     val json = buildJsonObject {
-        state.monthlyListMonth?.let { put("monthlyListMonth", it) }
+        state.monthlyListMonth?.let {
+            put("monthlyListMonth", it)
+        }
+
         put(
             "publishedBirthdays",
             buildJsonArray {
                 state.publishedBirthdays.sorted().forEach { add(it) }
             }
         )
-        state.educatorReminderDate?.let { put("educatorReminderDate", it) }
+
+        state.lastGroupCheckDate?.let {
+            put("lastGroupCheckDate", it)
+        }
+
+        state.educatorReminderDate?.let {
+            put("educatorReminderDate", it)
+        }
+
         put(
             "educatorRecipientsSent",
             buildJsonArray {
@@ -113,6 +128,28 @@ private suspend fun sendBirthdayMessage(
     return response["ok"]?.jsonPrimitive?.booleanOrNull == true
 }
 
+private fun getTargetBirthdayMonth(
+    today: LocalDate,
+    birthdays: List<Birthday>
+): YearMonth {
+    val currentMonth = YearMonth.from(today)
+    val nextMonth = currentMonth.plusMonths(1)
+
+    // Список наступного місяця надсилається напередодні,
+    // якщо першого числа є іменинники.
+    val isLastDayOfMonth = today.dayOfMonth == today.lengthOfMonth()
+
+    val hasBirthdayOnFirst = birthdays.any {
+        it.month == nextMonth.monthValue && it.day == 1
+    }
+
+    return if (isLastDayOfMonth && hasBirthdayOnFirst) {
+        nextMonth
+    } else {
+        currentMonth
+    }
+}
+
 suspend fun processBirthdaySchedule(
     client: HttpClient,
     token: String,
@@ -124,65 +161,91 @@ suspend fun processBirthdaySchedule(
     val birthdays = try {
         BirthdaySource.loadBirthdays()
     } catch (e: Exception) {
-        println("Birthday source error: ${e.message}")
+        println("Помилка отримання днів народження: ${e.message}")
         return
     }
 
     val path = birthdayStatePath()
     val state = readBirthdayState(path)
-    val monthKey = YearMonth.from(today).toString()
+    val currentTime = LocalTime.now(birthdayZone)
 
-    // On a new month, discard the previous month's publication history.
-    if (state.monthlyListMonth != monthKey) {
-        state.monthlyListMonth = monthKey
-        state.publishedBirthdays.clear()
+    // Групову розсилку перевіряємо один раз на день після 09:00.
+    if (
+        currentTime >= LocalTime.of(9, 0) &&
+        state.lastGroupCheckDate != today.toString()
+    ) {
+        val targetMonth = getTargetBirthdayMonth(today, birthdays)
+        val monthKey = targetMonth.toString()
+
+        // Очищуємо стан лише тоді, коли змінюється місяць списку.
+        // Якщо січневий список надіслано 31 грудня,
+        // 1 січня він не буде очищений повторно.
+        if (state.monthlyListMonth != monthKey) {
+            state.monthlyListMonth = monthKey
+            state.publishedBirthdays.clear()
+        }
+
+        // Враховуємо лише дні народження, які ще не відбулися.
+        val upcomingBirthdays = birthdays
+            .filter {
+                it.month == targetMonth.monthValue &&
+                        (
+                                targetMonth != YearMonth.from(today) ||
+                                        it.day >= today.dayOfMonth
+                                )
+            }
+            .sortedWith(
+                compareBy<Birthday> { it.day }.thenBy { it.name }
+            )
+
+        // Новими вважаються лише записи, яких ще не було в розсилці.
+        // Видалення дітей не запускає повторну розсилку.
+        val newBirthdays = upcomingBirthdays.filter {
+            birthdayKey(it) !in state.publishedBirthdays
+        }
+
+        if (newBirthdays.isNotEmpty()) {
+            val groupId = try {
+                database.getTargetChatId()
+            } catch (e: Exception) {
+                println("Не вдалося отримати ID групи: ${e.message}")
+                null
+            }
+
+            if (groupId != null) {
+                try {
+                    val sent = sendBirthdayMessage(
+                        client,
+                        token,
+                        groupId,
+                        BirthdayMessages.monthlyList(
+                            upcomingBirthdays,
+                            targetMonth.month,
+                            targetMonth.year
+                        )
+                    )
+
+                    if (sent) {
+                        state.publishedBirthdays.addAll(
+                            upcomingBirthdays.map(::birthdayKey)
+                        )
+                        println("Список днів народження надіслано: $monthKey")
+                    } else {
+                        println("Telegram не прийняв список днів народження")
+                    }
+                } catch (e: Exception) {
+                    println("Помилка групової розсилки: ${e.message}")
+                }
+            } else {
+                println("Не налаштовано групу для розсилки днів народження")
+            }
+        }
+
+        state.lastGroupCheckDate = today.toString()
         writeBirthdayState(path, state)
     }
 
-    // Only birthdays that have not passed yet are included in a new post.
-    val upcomingBirthdays = birthdays.filter {
-        it.month == today.monthValue && it.day >= today.dayOfMonth
-    }
-
-    // Deletions alone do not trigger a new group message.
-    // A newly added birthday or changed birthday data does.
-    val newBirthdays = upcomingBirthdays.filter {
-        birthdayKey(it) !in state.publishedBirthdays
-    }
-
-    if (newBirthdays.isNotEmpty()) {
-        val groupId = database.getTargetChatId()
-            ?.toString()
-            ?.toLongOrNull()
-
-        if (groupId != null) {
-            try {
-                val sent = sendBirthdayMessage(
-                    client,
-                    token,
-                    groupId,
-                    BirthdayMessages.monthlyList(
-                        upcomingBirthdays,
-                        today.month,
-                        today.year
-                    )
-                )
-
-                if (sent) {
-                    state.publishedBirthdays.addAll(upcomingBirthdays.map(::birthdayKey))
-                    writeBirthdayState(path, state)
-                } else {
-                    println("Monthly birthday list was not accepted by Telegram")
-                }
-            } catch (e: Exception) {
-                println("Monthly birthday list error: ${e.message}")
-            }
-        } else {
-            println("Monthly birthday list skipped: target group chat is not configured")
-        }
-    }
-
-    // Private educator reminder: exactly three days before each birthday.
+    // Особисте нагадування вихователю за три дні до дня народження.
     val birthdayDate = today.plusDays(3)
     val reminderDateKey = birthdayDate.toString()
 
@@ -192,13 +255,17 @@ suspend fun processBirthdaySchedule(
         writeBirthdayState(path, state)
     }
 
-    val reminder = BirthdayMessages.educatorReminder(birthdays, birthdayDate)
+    val reminder = BirthdayMessages.educatorReminder(
+        birthdays,
+        birthdayDate
+    )
+
     if (reminder.isBlank()) return
 
     val recipients = try {
         (database.getAdditionalRecipients() + adminId).distinct()
     } catch (e: Exception) {
-        println("Could not load birthday recipients: ${e.message}")
+        println("Не вдалося отримати список отримувачів: ${e.message}")
         return
     }
 
@@ -206,13 +273,19 @@ suspend fun processBirthdaySchedule(
         if (recipientId in state.educatorRecipientsSent) continue
 
         try {
-            val sent = sendBirthdayMessage(client, token, recipientId, reminder)
+            val sent = sendBirthdayMessage(
+                client,
+                token,
+                recipientId,
+                reminder
+            )
+
             if (sent) {
                 state.educatorRecipientsSent.add(recipientId)
                 writeBirthdayState(path, state)
             }
         } catch (e: Exception) {
-            println("Birthday reminder error for $recipientId: ${e.message}")
+            println("Помилка нагадування для $recipientId: ${e.message}")
         }
     }
 }
