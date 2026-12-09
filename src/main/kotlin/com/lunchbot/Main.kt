@@ -1,5 +1,6 @@
 package com.lunchbot
 
+import com.lunchbot.birthday.processBirthdaySchedule
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import kotlinx.coroutines.delay
@@ -29,6 +30,7 @@ fun main() = runBlocking {
             socketTimeoutMillis = 40_000
         }
     }
+
     val database = Database()
 
     try {
@@ -55,13 +57,21 @@ fun main() = runBlocking {
 
         while (true) {
             try {
-                // Перевіряємо розклад перед отриманням повідомлень
+                // Перевіряємо розклад перед отриманням повідомлень.
                 processSchedule(
                     client,
                     token,
                     database,
                     adminId
                 )
+/*
+                // Перевіряємо дні народження.
+                processBirthdaySchedule(
+                    client,
+                    token,
+                    database,
+                    adminId
+                )*/
 
                 val parameters = mutableMapOf(
                     "timeout" to "25"
