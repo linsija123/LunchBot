@@ -5,50 +5,66 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 
-// Щоденне автоматичне створення та закриття списку
+// Щоденне автоматичне створення, закриття та фіналізація списку.
 internal suspend fun processSchedule(
     client: HttpClient,
     token: String,
     database: Database,
     adminId: Long
 ) {
-    if (database.isPaused()) return
     val date = today()
     if (isWeekend(date)) return
-    val currentTime = botNow().toLocalTime()
-    val startTime = database.getStartTime()
-    val closeTime = database.getCloseTime()
-    if (currentTime.isBefore(startTime)) return
-    val targetChatId = database.getTargetChatId() ?: return
 
+    val currentTime = botNow().toLocalTime()
+    val closeTime = database.getCloseTime()
+
+    // Закриття та фіналізація не залежать від паузи, часу публікації
+    // або наявності цільового групового чату.
+    val existingStatus = database.getListStatus(date)
+    if (existingStatus == "OPEN" && !currentTime.isBefore(closeTime)) {
+        database.closeDailyList(date)
+        runCatching { updateListMessage(client, token, database, date) }
+            .onFailure { println("Could not update closed list: ${it.message}") }
+    }
+
+    if (database.getListStatus(date) == "CLOSED") {
+        sendEducatorLists(client, token, database, date, adminId)
+
+        if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
+            !database.isEducatorFinalized(date)
+        ) {
+            finalizeEducatorEditing(client, token, database, date)
+        }
+    }
+
+    if (database.isPaused()) return
+    if (currentTime.isBefore(database.getStartTime())) return
+
+    val targetChatId = database.getTargetChatId() ?: return
     database.createDailyList(date, cleanupHistory = testDateTime == null)
+
     if (database.getTelegramMessage(date) == null) {
         val children = sortChildren(database.getChildren(date))
+        val closed = database.getListStatus(date) == "CLOSED"
         val response = sendMessage(
             client, token, targetChatId, renderList(date, database),
-            createListKeyboard(children, database.getListStatus(date) == "CLOSED")
+            createListKeyboard(children, closed)
         )
         val messageId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
             ?: error("Could not get message ID")
         database.saveTelegramMessage(date, targetChatId, messageId)
     }
 
-    if (currentTime.isBefore(closeTime)) return
-
-    if (database.getListStatus(date) == "OPEN") {
+    // Якщо список створено після часу закриття, закриваємо його одразу.
+    if (!currentTime.isBefore(closeTime) && database.getListStatus(date) == "OPEN") {
         database.closeDailyList(date)
-        try {
-            updateListMessage(client, token, database, date)
-        } catch (e: Exception) {
-            println("Could not update closed list: ${e.message}")
+        updateListMessage(client, token, database, date)
+        sendEducatorLists(client, token, database, date, adminId)
+
+        if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) &&
+            !database.isEducatorFinalized(date)
+        ) {
+            finalizeEducatorEditing(client, token, database, date)
         }
-    }
-
-    // Надсилаємо редагований список адміністратору та всім вихователям-отримувачам.
-    sendEducatorLists(client, token, database, date, adminId)
-
-    // О 18:00 автоматично завершуємо редагування без додаткових повідомлень.
-    if (!currentTime.isBefore(EDUCATOR_FINALIZE_TIME) && !database.isEducatorFinalized(date)) {
-        finalizeEducatorEditing(client, token, database, date)
     }
 }

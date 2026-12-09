@@ -34,6 +34,8 @@ internal suspend fun handleMessage(
         ?.jsonPrimitive
         ?.content ?: return
 
+    val actor = actorLabel(message["from"]?.jsonObject, fromId)
+
     val date = today()
 
     val repliedMessageId = message["reply_to_message"]
@@ -60,6 +62,7 @@ internal suspend fun handleMessage(
 
             if (pendingAdds.remove(fromId, pending)) {
                 addTimeoutJobs.remove(fromId)?.cancel()
+                val beforeNames = database.getChildren(date).map { it.name }.toSet()
                 val added = when (pending.flow) {
                     AddFlow.GROUP -> {
                         // У груповому чаті батьки та вихователь мають однакові права до часу закриття.
@@ -80,9 +83,23 @@ internal suspend fun handleMessage(
                 }
 
                 if (added > 0) {
-                    updateListMessage(client, token, database, date)
-                    if (pending.flow == AddFlow.EDUCATOR_PRIVATE) {
-                        updateEducatorMessages(client, token, database, date)
+                    val actuallyAdded = database.getChildren(date)
+                        .map { it.name }
+                        .filter { it !in beforeNames }
+                    actuallyAdded.forEach {
+                        database.recordActivity(date, "ADD", it, actor)
+                    }
+                    // Якщо повідомлення в батьківській групі не знайдено або Telegram
+                    // не дозволив його редагувати, нове повідомлення зі списком не створюємо.
+                    // Особисті списки вихователів усе одно синхронізуємо.
+                    syncChangedList(client, token, database, date)
+                    val groupChatId = if (pending.flow == AddFlow.GROUP) chatId
+                        else database.getTargetChatId()
+                    if (groupChatId != null && actuallyAdded.isNotEmpty()) {
+                        sendMessage(
+                            client, token, groupChatId,
+                            "➕ Додано до списку: ${actuallyAdded.joinToString(", ")}"
+                        )
                     }
                 }
                 val resultText = when {
@@ -160,6 +177,29 @@ internal suspend fun handleMessage(
                 Для перегляду списку використовуйте /list.
                 """.trimIndent()
             )
+        }
+
+        "/log" -> {
+            if (fromId != adminId) {
+                sendMessage(client, token, chatId, "Ця команда доступна лише адміністратору.")
+                return
+            }
+            if (isGroupChat(message)) {
+                sendMessage(client, token, chatId, "Надішліть команду /log в особистому чаті з ботом.")
+                return
+            }
+
+            val entries = database.getRecentActivity(20)
+            val logText = if (entries.isEmpty()) {
+                "Журнал поки порожній. Дії з додавання та видалення дітей з’являтимуться тут."
+            } else {
+                "📋 Останні ${entries.size} дій LunchBot:\n\n" + entries.joinToString("\n") { entry ->
+                    val icon = if (entry.action == "ADD") "➕" else "➖"
+                    val actionText = if (entry.action == "ADD") "додано" else "видалено"
+                    "$icon ${entry.occurredAt} — $actionText: ${entry.childName}\n   Хто: ${entry.actor}"
+                }
+            }
+            sendMessage(client, token, chatId, logText)
         }
 
         "/list" -> {

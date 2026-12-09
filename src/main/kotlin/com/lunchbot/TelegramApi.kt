@@ -10,6 +10,20 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+// Формує зрозуміле ім’я користувача для журналу дій.
+internal fun actorLabel(user: JsonObject?, fallbackId: Long? = null): String {
+    val firstName = user?.get("first_name")?.jsonPrimitive?.content.orEmpty()
+    val username = user?.get("username")?.jsonPrimitive?.content
+
+    return when {
+        username != null && firstName.isNotBlank() -> "$firstName (@$username)"
+        username != null -> "@$username"
+        firstName.isNotBlank() -> firstName
+        fallbackId != null -> "ID $fallbackId"
+        else -> "невідомо"
+    }
+}
+
 internal suspend fun telegramRequest(
     client: HttpClient,
     token: String,

@@ -11,6 +11,13 @@ data class ChildEntry(
     val name: String
 )
 
+data class ActivityLogEntry(
+    val occurredAt: String,
+    val action: String,
+    val childName: String,
+    val actor: String
+)
+
 class Database(
     private val filePath: String = "lunchbot.db"
 ) : AutoCloseable {
@@ -114,6 +121,19 @@ class Database(
                     FOREIGN KEY (list_date)
                         REFERENCES daily_lists(list_date)
                         ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS activity_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    occurred_at TEXT NOT NULL,
+                    list_date TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    child_name TEXT NOT NULL,
+                    actor TEXT NOT NULL
                 )
                 """.trimIndent()
             )
@@ -323,32 +343,28 @@ class Database(
         }
     }
 
-    // Зберігаємо поточний список і попередній фінальний список.
-    // Після фіналізації поточного попередній більше не потрібен.
+    // Зберігаємо поточний список і попередній список до фіналізації поточного.
+    // Якщо поточного списку ще немає (наприклад, під час стартового очищення),
+    // історію не видаляємо.
     private fun cleanupDailyHistory(date: LocalDate, currentListId: Long?) {
-        val currentFinalized = currentListId?.let { listId ->
-            connection.prepareStatement(
-                "SELECT educator_finalized FROM daily_lists WHERE id = ?"
-            ).use { statement ->
-                statement.setLong(1, listId)
-                statement.executeQuery().use { result ->
-                    result.next() && result.getInt("educator_finalized") == 1
-                }
+        if (currentListId == null) return
+
+        val currentFinalized = connection.prepareStatement(
+            "SELECT educator_finalized FROM daily_lists WHERE id = ?"
+        ).use { statement ->
+            statement.setLong(1, currentListId)
+            statement.executeQuery().use { result ->
+                result.next() && result.getInt("educator_finalized") == 1
             }
-        } ?: false
+        }
 
-        val idsToKeep = mutableListOf<Long>()
-        currentListId?.let(idsToKeep::add)
+        val idsToKeep = mutableListOf(currentListId)
 
-        // Поки поточний список не фіналізований,
-        // сохраняємо попередній фінальний список для порівняння.
-        if (currentListId != null && !currentFinalized) {
-            val previousFinalListId = connection.prepareStatement(
+        if (!currentFinalized) {
+            val previousListId = connection.prepareStatement(
                 """
                 SELECT id FROM daily_lists
-                WHERE status = 'CLOSED'
-                  AND educator_finalized = 1
-                  AND list_date < ?
+                WHERE list_date < ?
                 ORDER BY list_date DESC
                 LIMIT 1
                 """.trimIndent()
@@ -358,25 +374,14 @@ class Database(
                     if (result.next()) result.getLong("id") else null
                 }
             }
-
-            previousFinalListId?.let(idsToKeep::add)
-        }
-
-        if (idsToKeep.isEmpty()) {
-            connection.createStatement().use {
-                it.executeUpdate("DELETE FROM daily_lists")
-            }
-            return
+            previousListId?.let(idsToKeep::add)
         }
 
         val placeholders = idsToKeep.joinToString(",") { "?" }
-
         connection.prepareStatement(
             "DELETE FROM daily_lists WHERE id NOT IN ($placeholders)"
         ).use { statement ->
-            idsToKeep.forEachIndexed { index, id ->
-                statement.setLong(index + 1, id)
-            }
+            idsToKeep.forEachIndexed { index, id -> statement.setLong(index + 1, id) }
             statement.executeUpdate()
         }
     }
@@ -561,6 +566,56 @@ class Database(
             it.setLong(2, listId)
             return it.executeUpdate() > 0
         }
+    }
+
+    @Synchronized
+    fun recordActivity(
+        date: LocalDate,
+        action: String,
+        childName: String,
+        actor: String
+    ) {
+        connection.prepareStatement(
+            """
+            INSERT INTO activity_log (occurred_at, list_date, action, child_name, actor)
+            VALUES (?, ?, ?, ?, ?)
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, botNow().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))
+            statement.setString(2, date.toString())
+            statement.setString(3, action)
+            statement.setString(4, childName)
+            statement.setString(5, actor)
+            statement.executeUpdate()
+        }
+    }
+
+    @Synchronized
+    fun getRecentActivity(limit: Int = 20): List<ActivityLogEntry> {
+        val entries = mutableListOf<ActivityLogEntry>()
+        connection.prepareStatement(
+            """
+            SELECT occurred_at, action, child_name, actor
+            FROM activity_log
+            ORDER BY id DESC
+            LIMIT ?
+            """.trimIndent()
+        ).use { statement ->
+            statement.setInt(1, limit.coerceIn(1, 100))
+            statement.executeQuery().use { result ->
+                while (result.next()) {
+                    entries.add(
+                        ActivityLogEntry(
+                            occurredAt = result.getString("occurred_at"),
+                            action = result.getString("action"),
+                            childName = result.getString("child_name"),
+                            actor = result.getString("actor")
+                        )
+                    )
+                }
+            }
+        }
+        return entries
     }
 
     fun isEducatorFinalized(date: LocalDate): Boolean {

@@ -70,6 +70,29 @@ internal suspend fun updateListMessage(
     )
 }
 
+
+// Синхронізація після будь-якої успішної зміни: групове повідомлення
+// редагуємо лише за наявності збереженого message_id; нове не створюємо.
+// Помилка редагування в групі не повинна заважати оновленню вихователів.
+internal suspend fun syncChangedList(
+    client: HttpClient,
+    token: String,
+    database: Database,
+    date: LocalDate
+) {
+    try {
+        updateListMessage(client, token, database, date)
+    } catch (e: Exception) {
+        println("Could not update parent group list: ${e.message}")
+    }
+
+    try {
+        updateEducatorMessages(client, token, database, date)
+    } catch (e: Exception) {
+        println("Could not update educator lists: ${e.message}")
+    }
+}
+
 // Створення або відкриття списку вручну
 internal suspend fun showList(
     client: HttpClient,

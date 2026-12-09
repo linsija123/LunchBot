@@ -9,6 +9,37 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 
+// Спільна логіка видалення для батьківського та виховательського сценаріїв.
+// Різниця між ними залишається лише в перевірці/методі видалення в Database.
+private suspend fun removeChildAndSync(
+    client: HttpClient,
+    token: String,
+    database: Database,
+    date: java.time.LocalDate,
+    childId: Long,
+    actor: String,
+    notificationChatId: Long?,
+    remove: () -> Boolean
+) {
+    val childName = database.getChildren(date).find { it.id == childId }?.name
+    if (!remove()) return
+
+    if (childName != null) {
+        database.recordActivity(date, "REMOVE", childName, actor)
+    }
+
+    // Спроба оновити збережене повідомлення групи та незалежно від цього —
+    // особисті списки вихователів. Нове повідомлення зі списком не створюється.
+    syncChangedList(client, token, database, date)
+
+    if (notificationChatId != null && childName != null) {
+        sendMessage(
+            client, token, notificationChatId,
+            "➖ Видалено зі списку: $childName"
+        )
+    }
+}
+
 // Обробка натискання inline-кнопок
 internal suspend fun handleCallback(
     client: HttpClient,
@@ -24,6 +55,7 @@ internal suspend fun handleCallback(
     val messageId = message["message_id"]?.jsonPrimitive?.long ?: return
     val userId = callback["from"]?.jsonObject?.get("id")?.jsonPrimitive?.long ?: return
     val date = today()
+    val actor = actorLabel(callback["from"]?.jsonObject, userId)
     answerCallback(client, token, callbackId)
 
     // Редагування після закриття доступне лише адміністратору та /setrecipient.
@@ -129,9 +161,11 @@ internal suspend fun handleCallback(
 
             data.startsWith("edu_del_confirm:") -> {
                 val childId = data.substringAfter(":").toLongOrNull() ?: return
-                database.removeChildAfterClose(date, childId)
-                updateListMessage(client, token, database, date)
-                updateEducatorMessages(client, token, database, date)
+                removeChildAndSync(
+                    client, token, database, date, childId, actor,
+                    notificationChatId = database.getTargetChatId(),
+                    remove = { database.removeChildAfterClose(date, childId) }
+                )
             }
 
             data == "edu_del_back" -> {
@@ -196,8 +230,11 @@ internal suspend fun handleCallback(
 
         data.startsWith("del_confirm:") -> {
             val childId = data.substringAfter(":").toLongOrNull() ?: return
-            database.removeChild(date, childId)
-            updateListMessage(client, token, database, date)
+            removeChildAndSync(
+                client, token, database, date, childId, actor,
+                notificationChatId = database.getTargetChatId() ?: chatId,
+                remove = { database.removeChild(date, childId) }
+            )
         }
 
         data == "del_cancel" -> showDeleteMenu(client, token, database, chatId, messageId)
