@@ -13,8 +13,8 @@ internal fun isEducator(userId: Long, database: Database, adminId: Long): Boolea
     userId == adminId || userId in database.getAdditionalRecipients()
 
 // У групі всі учасники, включно з вихователем, мають однакові права до закриття голосування.
-internal fun isGroupListEditingAllowed(date: LocalDate, database: Database): Boolean =
-    database.getListStatus(date) == "OPEN" &&
+fun isGroupListEditingAllowed(date: LocalDate, database: Database): Boolean =
+    database.getListStatus(date)?.startsWith("OPEN |") == true &&
             botNow().toLocalTime().isBefore(database.getCloseTime())
 
 // Приватний інтерфейс вихователя призначений для другого етапу — після закриття голосування.
