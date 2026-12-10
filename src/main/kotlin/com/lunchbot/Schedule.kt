@@ -37,7 +37,7 @@ internal suspend fun processSchedule(
     // або наявності цільового групового чату.
     val existingStatus = database.getListStatus(date)
 
-    if (existingStatus == "OPEN" && !currentTime.isBefore(closeTime)) {
+    if (existingStatus?.startsWith("OPEN") == true && !currentTime.isBefore(closeTime)) {
         database.closeDailyList(date)
 
         runCatching {
