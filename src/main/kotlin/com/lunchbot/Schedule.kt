@@ -91,7 +91,10 @@ internal suspend fun processSchedule(
     }
 
     // Якщо список створено після часу закриття, закриваємо його одразу.
-    if (!currentTime.isBefore(closeTime) && database.getListStatus(date) == "OPEN") {
+    if (
+        !currentTime.isBefore(closeTime) &&
+        database.getListStatus(date)?.startsWith("OPEN |") == true
+    ) {
         database.closeDailyList(date)
         updateListMessage(client, token, database, date)
         sendEducatorLists(client, token, database, date, adminId)
