@@ -14,7 +14,7 @@ internal fun isEducator(userId: Long, database: Database, adminId: Long): Boolea
 
 // У групі всі учасники, включно з вихователем, мають однакові права до закриття голосування.
 fun isGroupListEditingAllowed(date: LocalDate, database: Database): Boolean =
-    database.getListStatus(date)?.startsWith("OPEN |") == true &&
+    database.getListStatus(date) == "OPEN" &&
             botNow().toLocalTime().isBefore(database.getCloseTime())
 
 // Приватний інтерфейс вихователя призначений для другого етапу — після закриття голосування.
@@ -140,6 +140,7 @@ internal suspend fun updateEducatorMessages(
     }
 }
 
+
 internal suspend fun sendEducatorLists(
     client: HttpClient,
     token: String,
@@ -147,25 +148,93 @@ internal suspend fun sendEducatorLists(
     date: LocalDate,
     adminId: Long
 ) {
-    val recipients = (listOf(adminId) + database.getAdditionalRecipients()).distinct()
+    println("========== [EDUCATOR] START ==========")
+    println("[EDUCATOR] date=$date")
+    println("[EDUCATOR] adminId=$adminId")
+
+    val additionalRecipients = try {
+        database.getAdditionalRecipients().also {
+            println("[EDUCATOR] additionalRecipients=$it")
+        }
+    } catch (e: Exception) {
+        println("[EDUCATOR] FAILED to get additional recipients: ${e.message}")
+        e.printStackTrace()
+        throw e
+    }
+
+    val recipients = (listOf(adminId) + additionalRecipients).distinct()
+
+    println("[EDUCATOR] recipients=$recipients")
+    println("[EDUCATOR] recipients count=${recipients.size}")
+
     for (recipientId in recipients) {
-        if (database.getEducatorMessage(date, recipientId) != null) continue
-        try {
-            val response = sendMessage(
-                client, token, recipientId, renderEducatorList(date, database),
-                createEducatorKeyboard(
-                    database.getChildren(date),
-                    isEducatorEditingAllowed(date, database)
-                )
-            )
-            val messageId = response["result"]?.jsonObject?.get("message_id")?.jsonPrimitive?.long
-                ?: error("Could not get educator message ID")
-            database.saveEducatorMessage(date, recipientId, messageId)
+        println("--------------------------------------")
+        println("[EDUCATOR] Processing recipient=$recipientId")
+
+        val existingMessage = try {
+            database.getEducatorMessage(date, recipientId).also {
+                println("[EDUCATOR] existingMessage for $recipientId = $it")
+            }
         } catch (e: Exception) {
-            println("Could not send educator list to $recipientId: ${e.message}")
+            println("[EDUCATOR] FAILED to check existing message for $recipientId: ${e.message}")
+            e.printStackTrace()
+            continue
+        }
+
+        if (existingMessage != null) {
+            println("[EDUCATOR] SKIPPED recipient=$recipientId: message already exists")
+            continue
+        }
+
+        try {
+            println("[EDUCATOR] Preparing message for recipient=$recipientId")
+
+            val children = database.getChildren(date)
+            println("[EDUCATOR] children count=${children.size}")
+
+            val editable = isEducatorEditingAllowed(date, database)
+            println("[EDUCATOR] editingAllowed=$editable")
+
+            val messageText = renderEducatorList(date, database)
+            val keyboard = createEducatorKeyboard(children, editable)
+
+            println("[EDUCATOR] Sending Telegram message to $recipientId")
+
+            val response = sendMessage(
+                client,
+                token,
+                recipientId,
+                messageText,
+                keyboard
+            )
+
+            println("[EDUCATOR] Telegram response for $recipientId: $response")
+
+            val messageId = response["result"]
+                ?.jsonObject
+                ?.get("message_id")
+                ?.jsonPrimitive
+                ?.long
+                ?: error("Could not get educator message ID")
+
+            println("[EDUCATOR] Message sent. recipient=$recipientId messageId=$messageId")
+            println("[EDUCATOR] Saving message ID to database")
+
+            database.saveEducatorMessage(date, recipientId, messageId)
+
+            println("[EDUCATOR] SUCCESS recipient=$recipientId messageId=$messageId")
+
+        } catch (e: Exception) {
+            println("[EDUCATOR] FAILED recipient=$recipientId")
+            println("[EDUCATOR] Error: ${e.message}")
+            e.printStackTrace()
         }
     }
+
+    println("[EDUCATOR] FINISHED date=$date")
+    println("========== [EDUCATOR] END ==========")
 }
+
 
 internal suspend fun finalizeEducatorEditing(
     client: HttpClient,

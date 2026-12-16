@@ -194,7 +194,7 @@ internal suspend fun handleCallback(
     // Спільні кнопки групи однакові для батьків і вихователя;
 // працюють до часу закриття голосування.
     if (
-        database.getListStatus(date)?.startsWith("OPEN |") != true ||
+        database.getListStatus(date) != "OPEN" ||
         !botNow().toLocalTime().isBefore(database.getCloseTime())
     ) {
         sendMessage(

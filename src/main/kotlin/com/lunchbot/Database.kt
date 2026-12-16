@@ -760,6 +760,24 @@ class Database(
     fun getListStatus(date: LocalDate): String? {
         connection.prepareStatement(
             """
+        SELECT status
+        FROM daily_lists
+        WHERE list_date = ?
+        """.trimIndent()
+        ).use {
+            it.setString(1, date.toString())
+
+            it.executeQuery().use { result ->
+                return if (result.next()) {
+                    result.getString("status")
+                } else null
+            }
+        }
+    }
+
+    fun getListDisplayStatus(date: LocalDate): String? {
+        connection.prepareStatement(
+            """
         SELECT status, educator_finalized
         FROM daily_lists
         WHERE list_date = ?

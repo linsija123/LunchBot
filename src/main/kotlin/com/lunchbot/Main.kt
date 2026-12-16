@@ -64,14 +64,14 @@ fun main() = runBlocking {
                     database,
                     adminId
                 )
-/*
+
                 // Перевіряємо дні народження.
                 processBirthdaySchedule(
                     client,
                     token,
                     database,
                     adminId
-                )*/
+                )
 
                 val parameters = mutableMapOf(
                     "timeout" to "25"

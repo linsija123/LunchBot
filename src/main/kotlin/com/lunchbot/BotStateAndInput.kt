@@ -86,7 +86,7 @@ internal val unsafeNameCommandPattern = Regex(
             "(?:\\s+\\p{L}+){0,2}\\s+(баз[ауы]|таблиц\\p{L}*)(?![\\p{L}\\p{N}])"
 )
 
-internal val validChildNamePattern = Regex("^[\\p{L}\\p{M}]+(?:[ .’'ʼ-][\\p{L}\\p{M}]+)*$")
+internal val validChildNamePattern = Regex("^[\\p{L}\\p{M}]+(?:[ .’'ʼ-][\\p{L}\\p{M}]+)*\\.?$")
 internal const val MAX_CHILD_NAME_LENGTH = 50
 internal const val MAX_CHILDREN_PER_MESSAGE = 20
 internal const val MAX_ADD_MESSAGE_LENGTH = 1200

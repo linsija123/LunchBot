@@ -525,7 +525,7 @@ internal suspend fun handleMessage(
 
             val paused = database.isPaused()
             val count = database.getChildrenCount(date)
-            val status = database.getListStatus(date) ?: "NOT_CREATED"
+            val status = database.getListDisplayStatus(date) ?: "NOT_CREATED"
             val startTime = database.getStartTime()
             val closeTime = database.getCloseTime()
 
