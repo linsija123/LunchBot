@@ -17,6 +17,7 @@ private val birthdayZone = ZoneId.of("Europe/Tirane")
 private data class BirthdayState(
     var monthlyListMonth: String? = null,
     val publishedBirthdays: MutableSet<String> = mutableSetOf(),
+    val publishedEducators: MutableSet<String> = mutableSetOf(),
     var lastGroupCheckDate: String? = null,
     var educatorReminderDate: String? = null,
     val educatorRecipientsSent: MutableSet<Long> = mutableSetOf()
@@ -24,34 +25,23 @@ private data class BirthdayState(
 
 private fun birthdayStatePath(): Path {
     val configured = System.getenv("BIRTHDAY_STATE_FILE")
-    return Path.of(
-        configured?.takeIf { it.isNotBlank() }
-            ?: "data/birthday_state.json"
-    )
+    return Path.of(configured?.takeIf { it.isNotBlank() } ?: "data/birthday_state.json")
 }
 
 private fun readBirthdayState(path: Path): BirthdayState {
     if (!Files.exists(path)) return BirthdayState()
-
     return try {
         val json = Json.parseToJsonElement(Files.readString(path)).jsonObject
-
         BirthdayState(
-            monthlyListMonth =
-                json["monthlyListMonth"]?.jsonPrimitive?.contentOrNull,
-            publishedBirthdays = json["publishedBirthdays"]
-                ?.jsonArray
-                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?.toMutableSet()
-                ?: mutableSetOf(),
-            lastGroupCheckDate =
-                json["lastGroupCheckDate"]?.jsonPrimitive?.contentOrNull,
-            educatorReminderDate =
-                json["educatorReminderDate"]?.jsonPrimitive?.contentOrNull,
-            educatorRecipientsSent = json["educatorRecipientsSent"]
-                ?.jsonArray
-                ?.mapNotNull { it.jsonPrimitive.content.toLongOrNull() }
-                ?.toMutableSet()
+            monthlyListMonth = json["monthlyListMonth"]?.jsonPrimitive?.contentOrNull,
+            publishedBirthdays = json["publishedBirthdays"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }?.toMutableSet() ?: mutableSetOf(),
+            publishedEducators = json["publishedEducators"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }?.toMutableSet() ?: mutableSetOf(),
+            lastGroupCheckDate = json["lastGroupCheckDate"]?.jsonPrimitive?.contentOrNull,
+            educatorReminderDate = json["educatorReminderDate"]?.jsonPrimitive?.contentOrNull,
+            educatorRecipientsSent = json["educatorRecipientsSent"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.content.toLongOrNull() }?.toMutableSet()
                 ?: mutableSetOf()
         )
     } catch (e: Exception) {
@@ -62,45 +52,24 @@ private fun readBirthdayState(path: Path): BirthdayState {
 
 private fun writeBirthdayState(path: Path, state: BirthdayState) {
     path.parent?.let { Files.createDirectories(it) }
-
     val json = buildJsonObject {
-        state.monthlyListMonth?.let {
-            put("monthlyListMonth", it)
-        }
-
-        put(
-            "publishedBirthdays",
-            buildJsonArray {
-                state.publishedBirthdays.sorted().forEach { add(it) }
-            }
-        )
-
-        state.lastGroupCheckDate?.let {
-            put("lastGroupCheckDate", it)
-        }
-
-        state.educatorReminderDate?.let {
-            put("educatorReminderDate", it)
-        }
-
-        put(
-            "educatorRecipientsSent",
-            buildJsonArray {
-                state.educatorRecipientsSent.sorted().forEach { add(it) }
-            }
-        )
+        state.monthlyListMonth?.let { put("monthlyListMonth", it) }
+        put("publishedBirthdays", buildJsonArray {
+            state.publishedBirthdays.sorted().forEach { add(it) }
+        })
+        put("publishedEducators", buildJsonArray {
+            state.publishedEducators.sorted().forEach { add(it) }
+        })
+        state.lastGroupCheckDate?.let { put("lastGroupCheckDate", it) }
+        state.educatorReminderDate?.let { put("educatorReminderDate", it) }
+        put("educatorRecipientsSent", buildJsonArray {
+            state.educatorRecipientsSent.sorted().forEach { add(it) }
+        })
     }
-
     val temp = path.resolveSibling(path.fileName.toString() + ".tmp")
     Files.writeString(temp, json.toString())
-
     try {
-        Files.move(
-            temp,
-            path,
-            StandardCopyOption.REPLACE_EXISTING,
-            StandardCopyOption.ATOMIC_MOVE
-        )
+        Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     } catch (_: Exception) {
         Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING)
     }
@@ -108,6 +77,9 @@ private fun writeBirthdayState(path: Path, state: BirthdayState) {
 
 private fun birthdayKey(birthday: Birthday): String =
     "${birthday.name.trim().lowercase()}|${birthday.day}|${birthday.month}|${birthday.birthYear}"
+
+private fun educatorBirthdayKey(birthday: EducatorBirthday): String =
+    "${birthday.name.trim().lowercase()}|${birthday.day}|${birthday.month}"
 
 private suspend fun sendBirthdayMessage(
     client: HttpClient,
@@ -119,35 +91,23 @@ private suspend fun sendBirthdayMessage(
         client,
         token,
         "sendMessage",
-        mutableMapOf(
-            "chat_id" to chatId.toString(),
-            "text" to message
-        )
+        mutableMapOf("chat_id" to chatId.toString(), "text" to message)
     )
-
     return response["ok"]?.jsonPrimitive?.booleanOrNull == true
 }
 
 private fun getTargetBirthdayMonth(
     today: LocalDate,
-    birthdays: List<Birthday>
+    birthdays: List<Birthday>,
+    educators: List<EducatorBirthday>
 ): YearMonth {
     val currentMonth = YearMonth.from(today)
     val nextMonth = currentMonth.plusMonths(1)
-
-    // Список наступного місяця надсилається напередодні,
-    // якщо першого числа є іменинники.
     val isLastDayOfMonth = today.dayOfMonth == today.lengthOfMonth()
-
-    val hasBirthdayOnFirst = birthdays.any {
-        it.month == nextMonth.monthValue && it.day == 1
-    }
-
-    return if (isLastDayOfMonth && hasBirthdayOnFirst) {
-        nextMonth
-    } else {
-        currentMonth
-    }
+    val hasBirthdayOnFirst =
+        birthdays.any { it.month == nextMonth.monthValue && it.day == 1 } ||
+        educators.any { it.month == nextMonth.monthValue && it.day == 1 }
+    return if (isLastDayOfMonth && hasBirthdayOnFirst) nextMonth else currentMonth
 }
 
 suspend fun processBirthdaySchedule(
@@ -161,7 +121,14 @@ suspend fun processBirthdaySchedule(
     val birthdays = try {
         BirthdaySource.loadBirthdays()
     } catch (e: Exception) {
-        println("Помилка отримання днів народження: ${e.message}")
+        println("Помилка отримання днів народження дітей: ${e.message}")
+        return
+    }
+
+    val educators = try {
+        BirthdaySource.loadEducators()
+    } catch (e: Exception) {
+        println("Помилка отримання днів народження вихователів: ${e.message}")
         return
     }
 
@@ -169,42 +136,36 @@ suspend fun processBirthdaySchedule(
     val state = readBirthdayState(path)
     val currentTime = LocalTime.now(birthdayZone)
 
-    // Групову розсилку перевіряємо один раз на день після 09:00.
-    if (
-        currentTime >= LocalTime.of(9, 0) &&
-        state.lastGroupCheckDate != today.toString()
-    ) {
-        val targetMonth = getTargetBirthdayMonth(today, birthdays)
+    if (currentTime >= LocalTime.of(9, 0) && state.lastGroupCheckDate != today.toString()) {
+        val targetMonth = getTargetBirthdayMonth(today, birthdays, educators)
         val monthKey = targetMonth.toString()
 
-        // Очищуємо стан лише тоді, коли змінюється місяць списку.
-        // Якщо січневий список надіслано 31 грудня,
-        // 1 січня він не буде очищений повторно.
         if (state.monthlyListMonth != monthKey) {
             state.monthlyListMonth = monthKey
             state.publishedBirthdays.clear()
+            state.publishedEducators.clear()
         }
 
-        // Враховуємо лише дні народження, які ще не відбулися.
         val upcomingBirthdays = birthdays
             .filter {
                 it.month == targetMonth.monthValue &&
-                        (
-                                targetMonth != YearMonth.from(today) ||
-                                        it.day >= today.dayOfMonth
-                                )
+                    (targetMonth != YearMonth.from(today) || it.day >= today.dayOfMonth)
             }
-            .sortedWith(
-                compareBy<Birthday> { it.day }.thenBy { it.name }
-            )
+            .sortedWith(compareBy<Birthday> { it.day }.thenBy { it.name })
 
-        // Новими вважаються лише записи, яких ще не було в розсилці.
-        // Видалення дітей не запускає повторну розсилку.
-        val newBirthdays = upcomingBirthdays.filter {
-            birthdayKey(it) !in state.publishedBirthdays
+        val upcomingEducators = educators
+            .filter {
+                it.month == targetMonth.monthValue &&
+                    (targetMonth != YearMonth.from(today) || it.day >= today.dayOfMonth)
+            }
+            .sortedWith(compareBy<EducatorBirthday> { it.day }.thenBy { it.name })
+
+        val newBirthdays = upcomingBirthdays.filter { birthdayKey(it) !in state.publishedBirthdays }
+        val newEducators = upcomingEducators.filter {
+            educatorBirthdayKey(it) !in state.publishedEducators
         }
 
-        if (newBirthdays.isNotEmpty()) {
+        if (newBirthdays.isNotEmpty() || newEducators.isNotEmpty()) {
             val groupId = try {
                 database.getTargetChatId()
             } catch (e: Exception) {
@@ -220,15 +181,14 @@ suspend fun processBirthdaySchedule(
                         groupId,
                         BirthdayMessages.monthlyList(
                             upcomingBirthdays,
+                            upcomingEducators,
                             targetMonth.month,
                             targetMonth.year
                         )
                     )
-
                     if (sent) {
-                        state.publishedBirthdays.addAll(
-                            upcomingBirthdays.map(::birthdayKey)
-                        )
+                        state.publishedBirthdays.addAll(upcomingBirthdays.map(::birthdayKey))
+                        state.publishedEducators.addAll(upcomingEducators.map(::educatorBirthdayKey))
                         println("Список днів народження надіслано: $monthKey")
                     } else {
                         println("Telegram не прийняв список днів народження")
@@ -245,7 +205,7 @@ suspend fun processBirthdaySchedule(
         writeBirthdayState(path, state)
     }
 
-    // Особисте нагадування вихователю за три дні до дня народження.
+    // Особисте нагадування за три дні надсилається лише щодо днів народження дітей.
     val birthdayDate = today.plusDays(3)
     val reminderDateKey = birthdayDate.toString()
 
@@ -255,11 +215,7 @@ suspend fun processBirthdaySchedule(
         writeBirthdayState(path, state)
     }
 
-    val reminder = BirthdayMessages.educatorReminder(
-        birthdays,
-        birthdayDate
-    )
-
+    val reminder = BirthdayMessages.educatorReminder(birthdays, birthdayDate)
     if (reminder.isBlank()) return
 
     val recipients = try {
@@ -271,15 +227,8 @@ suspend fun processBirthdaySchedule(
 
     for (recipientId in recipients) {
         if (recipientId in state.educatorRecipientsSent) continue
-
         try {
-            val sent = sendBirthdayMessage(
-                client,
-                token,
-                recipientId,
-                reminder
-            )
-
+            val sent = sendBirthdayMessage(client, token, recipientId, reminder)
             if (sent) {
                 state.educatorRecipientsSent.add(recipientId)
                 writeBirthdayState(path, state)

@@ -4,7 +4,6 @@ import java.time.LocalDate
 import java.time.Month
 
 object BirthdayMessages {
-
     private val monthNames = mapOf(
         Month.JANUARY to "січня",
         Month.FEBRUARY to "лютого",
@@ -22,34 +21,36 @@ object BirthdayMessages {
 
     fun monthlyList(
         birthdays: List<Birthday>,
+        educators: List<EducatorBirthday>,
         month: Month,
         currentYear: Int
     ): String {
-        val entries = birthdays
+        val monthName = monthNames.getValue(month)
+        val childEntries = birthdays
             .filter { it.month == month.value }
             .sortedWith(compareBy<Birthday> { it.day }.thenBy { it.name })
-
-        val monthName = monthNames.getValue(month)
+        val educatorEntries = educators
+            .filter { it.month == month.value }
+            .sortedWith(compareBy<EducatorBirthday> { it.day }.thenBy { it.name })
 
         return buildString {
             append("🎂 У $monthName святкують дні народження:")
-            append("\n\n")
+            if (childEntries.isNotEmpty()) {
+                append("\n\n")
+                childEntries.forEachIndexed { index, birthday ->
+                    if (index > 0) append('\n')
+                    val age = currentYear - birthday.birthYear
+                    append("🎁 ${birthday.name} — ${birthday.day} $monthName (${age} ${yearWord(age)})")
+                }
+            }
 
-            entries.forEachIndexed { index, birthday ->
-                if (index > 0) append('\n')
-
-                val age = currentYear - birthday.birthYear
-                append("🎁 ")
-                append(birthday.name)
-                append(" — ")
-                append(birthday.day)
-                append(' ')
-                append(monthName)
-                append(" (")
-                append(age)
-                append(' ')
-                append(yearWord(age))
-                append(')')
+            if (educatorEntries.isNotEmpty()) {
+                append("\n\n🎉 Також у $monthName святкують дні народження вихователі:")
+                append("\n\n")
+                educatorEntries.forEachIndexed { index, educator ->
+                    if (index > 0) append('\n')
+                    append("🎈 ${educator.name} — ${educator.day} $monthName")
+                }
             }
 
             append("\n\nБудь ласка, не забудьте здійснити оплату. Дякуємо! 💛")
@@ -61,10 +62,7 @@ object BirthdayMessages {
         birthdayDate: LocalDate
     ): String {
         val names = birthdays
-            .filter {
-                it.month == birthdayDate.monthValue &&
-                        it.day == birthdayDate.dayOfMonth
-            }
+            .filter { it.month == birthdayDate.monthValue && it.day == birthdayDate.dayOfMonth }
             .map { it.name }
             .distinct()
 
@@ -72,19 +70,14 @@ object BirthdayMessages {
 
         val namesText = when (names.size) {
             1 -> names.first()
-            else -> names.dropLast(1).joinToString(", ") +
-                    " та " + names.last()
+            else -> names.dropLast(1).joinToString(", ") + " та " + names.last()
         }
-
-        val dateText =
-            "${birthdayDate.dayOfMonth} ${monthNames.getValue(birthdayDate.month)}"
-
+        val dateText = "${birthdayDate.dayOfMonth} ${monthNames.getValue(birthdayDate.month)}"
         return "🎂 У $namesText день народження через 3 дні — $dateText!"
     }
 
     private fun yearWord(age: Int): String {
         val lastDigit = age % 10
-
         return when {
             lastDigit in 2..4 -> "роки"
             else -> "років"
