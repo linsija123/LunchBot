@@ -112,7 +112,19 @@ internal suspend fun handleMessage(
                         database
                     ) -> "Голосування вже завершено. Зміни не внесено."
 
-                    else -> "Жодної нової дитини не додано. Можливо, усі імена вже є у списку."
+                    else -> {
+                        val alreadyExists = names.filter { name ->
+                            database.getChildren(date).any { child ->
+                                child.name.equals(name, ignoreCase = true)
+                            }
+                        }
+
+                        if (alreadyExists.isNotEmpty()) {
+                            "ℹ️ ${alreadyExists.joinToString(", ")} вже є у списку. Повторно додавати не потрібно."
+                        } else {
+                            "Не вдалося додати дітей до списку. Зміни не внесено."
+                        }
+                    }
                 }
                 editMessage(
                     client,
